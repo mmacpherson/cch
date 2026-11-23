@@ -1023,6 +1023,25 @@
      :headers {"Content-Type" "text/html; charset=utf-8"}
      :body    (usage-html window-key agent)}))
 
+(defn- handle-usage-json
+  "GET /usage.json[?window=5h|7d][&agent=claude-code|codex|agy] — the data
+  behind the /usage page, for clients that draw it themselves."
+  [req]
+  (try
+    (let [q          (parse-query (:query-string req))
+          window-key (parse-window q)
+          agent      (parse-agent q)]
+      {:status  200
+       :headers {"Content-Type" "application/json"}
+       :body    (json/generate-string
+                  (usage/json-view (usage/build-data agent window-key) agent window-key))})
+    (catch Exception e
+      (binding [*out* *err*]
+        (println (format "cch.server: /usage.json error: %s" (.getMessage e))))
+      {:status  500
+       :headers {"Content-Type" "application/json"}
+       :body    (json/generate-string {:error "Usage data unavailable"})})))
+
 (defn- handle-forecast
   "GET /forecast[?agent=claude-code|codex] — current pct, projected demand at
   reset (median, 90% band, P(cap)), and time-to-reset for the 5h and 7d
@@ -1310,6 +1329,9 @@
 
       (and (= request-method :get) (= uri "/usage"))
       (handle-usage req)
+
+      (and (= request-method :get) (= uri "/usage.json"))
+      (handle-usage-json req)
 
       (and (= request-method :get) (= uri "/debug"))
       {:status 200

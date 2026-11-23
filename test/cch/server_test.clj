@@ -651,6 +651,14 @@
   (testing "the product name is accepted as an alias"
     (is (= "agy" (#'server/parse-agent {:agent "antigravity"})))))
 
+(deftest usage-json-echoes-the-selection
+  (let [resp (http/get (url "/usage.json?agent=codex&window=5h"))
+        body (json/parse-string (:body resp) true)]
+    (is (= 200 (:status resp)))
+    (is (str/starts-with? (get-in resp [:headers "content-type"]) "application/json"))
+    (is (= "codex" (:agent body)))
+    (is (= "5h" (:window body)))))
+
 (deftest default-bind-is-loopback-only
   (is (every? server/loopback? server/loopback-hosts))
   (is (not (server/loopback? "::")))

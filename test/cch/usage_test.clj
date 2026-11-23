@@ -206,3 +206,23 @@
   (let [out (str (u/stat-tiles (fan-data)))]
     (is (re-find #"chance of cap" out))
     (is (re-find #"60%" out))))
+
+(deftest json-view-carries-what-the-charts-draw
+  (let [v (u/json-view (fan-data) "codex" :seven-day)]
+    (is (= {:agent "codex" :window "7d"} (select-keys v [:agent :window])))
+    (is (= 4 (count (:observed v))))
+    (is (= 24.0 (:last_pct v)))
+    (is (= 130.0 (get-in v [:projection :proj])))
+    (is (= 0.6 (get-in v [:projection :p_cap])))
+    (is (= 96 (count (get-in v [:projection :path]))))
+    (is (= #{:ts :lo :q25 :median :q75 :hi}
+           (set (keys (first (get-in v [:projection :path]))))))
+    (is (= 3600 (get-in v [:bars :step_secs])))
+    (is (= 168 (count (get-in v [:bars :rows]))) "one bar per hour of the window"))
+  (testing "a 5h window buckets by five minutes and may have no path"
+    (let [v (u/json-view (make-5h-data) "claude-code" :five-hour)]
+      (is (= "5h" (:window v)))
+      (is (= 300 (get-in v [:bars :step_secs])))
+      (is (= [] (get-in v [:projection :path])))))
+  (testing "no data leaves only the echo of the request"
+    (is (= {:agent "agy" :window "7d"} (u/json-view nil "agy" :seven-day)))))

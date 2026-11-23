@@ -295,11 +295,14 @@
 
 (def ^:private bars-chart-h 200)
 
+(defn- usage-bucket-step [window-key]
+  (if (= window-key :five-hour) 300 3600))
+
 (defn- usage-buckets
   "Per-bucket usage: observed increments before now, and the model's
   expected (mean) increments after it. The bucket holding `now` carries
   both, stacked. Returns [{:t :observed :expected}]."
-  [{:keys [window-start resets-at now observed projection]} step]
+  [{:keys [window-start resets-at now observed projection last-pct]} step]
   (let [obs (vec observed)
         cum-at (fn [t] (reduce (fn [v {:keys [ts pct]}] (if (<= ts t) pct (reduced v)))
                                0.0 obs))
@@ -311,7 +314,7 @@
         expected-by (second
                       (reduce (fn [[prev m] {:keys [ts mean]}]
                                 [mean (update m (bucket (dec ts)) (fnil + 0.0) (- mean prev))])
-                              [(double (or (:last-pct projection) (cum-at now))) {}]
+                              [(double (or last-pct (cum-at now))) {}]
                               (:path projection)))]
     (for [b (range 0 (- resets-at window-start) step)]
       {:t (+ window-start b)
@@ -326,8 +329,8 @@
   (when (and data (seq (:observed data)))
     (let [{:keys [window-key window-start resets-at now]} data
           five? (= window-key :five-hour)
-          step (if five? 300 3600)
-          rows (usage-buckets (assoc-in data [:projection :last-pct] (:last-pct data)) step)
+          step (usage-bucket-step window-key)
+          rows (usage-buckets data step)
           margin-r {:top 30 :right 32 :bottom 30 :left 56}
           {:keys [x0 y0 x1 y1]} {:x0 (:left margin-r) :y0 (:top margin-r)
                                  :x1 (- chart-w (:right margin-r))
@@ -372,6 +375,37 @@
             [:rect {:x x :y (sy (+ observed expected)) :width bar-w
                     :height (- (sy observed) (sy (+ observed expected)))
                     :fill projection-color :fill-opacity 0.35 :class "bar-expected"}])])])))
+
+(defn json-view
+  "The Usage bundle as plain data for JSON clients (native meters): the
+  observed samples, the forecast with its path, and the per-bucket bars the
+  second chart draws. `agent` and `window-key` are echoed so a client can
+  tell an empty window from a wrong request."
+  [data agent window-key]
+  (let [five? (= window-key :five-hour)
+        base {:agent agent :window (if five? "5h" "7d")}]
+    (if-not data
+      base
+      (let [{:keys [window-start resets-at now last-pct rate-phr observed projection]} data
+            step (usage-bucket-step window-key)
+            point (fn [p] (select-keys p [:ts :lo :q25 :median :q75 :hi]))]
+        (assoc base
+               :window_start window-start
+               :resets_at resets-at
+               :now now
+               :last_pct last-pct
+               :rate_phr rate-phr
+               :observed (mapv #(select-keys % [:ts :pct]) observed)
+               :projection (when projection
+                             {:name (:name projection)
+                              :proj (:proj projection)
+                              :band (some-> (:band projection) (select-keys [:lo :hi]))
+                              :p_cap (:p-cap projection)
+                              :path (mapv point (:path projection))})
+               :bars {:step_secs step
+                      :rows (if (seq observed)
+                              (vec (usage-buckets data step))
+                              [])})))))
 
 (defn page-body
   "Hiccup body for the /usage page. Caller wraps with html/head/nav."
