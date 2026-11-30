@@ -8,6 +8,7 @@
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [cli.settings :as settings]
+            [cch.control.agy-registration :as registration]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import (java.time Instant)))
@@ -367,7 +368,6 @@
                                      (:updated-input reconciled) (assoc :overwrite (:updated-input reconciled)))))
       (json/generate-string
         (cond
-          (= event "RegisterAgy") (:hook-specific-output reconciled {})
           (and (= event "Stop") (:context reconciled))
           {:decision "continue" :reason (:context reconciled)}
           (and (= "SessionStart" event) (:context reconciled))
@@ -415,12 +415,16 @@
 
 (def registration-permission "command(cch-agy-register)")
 
+(defn registration-permissions []
+  [registration-permission (str "write_file(" (registration/directory) ")")])
+
 (defn install-registration-permission! [& {:keys [config-path]}]
   (let [path (or config-path (settings-path))
         data (settings/read-settings path)]
+    (registration/ensure-directory!)
     (settings/write-settings!
       path (update-in data [:permissions :allow]
-                      #(vec (distinct (conj (vec %) registration-permission)))))
+                      #(vec (distinct (into (vec %) (registration-permissions))))))
     {:path path}))
 
 (defn uninstall-registration-permission! [& {:keys [config-path]}]
@@ -430,7 +434,7 @@
         (when (contains? (:permissions data) :allow)
           (settings/write-settings!
             path (update-in data [:permissions :allow]
-                            #(vec (remove #{registration-permission} %)))))))
+                            #(vec (remove (set (registration-permissions)) %)))))))
     {:path path}))
 
 (defn registration-command-path []

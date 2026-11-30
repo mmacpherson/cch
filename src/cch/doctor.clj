@@ -15,6 +15,7 @@
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [cch.agents.agy :as agy]
+            [cch.control.agy-registration :as agy-registration]
             [cch.config-db :as cdb]
             [cli.codex-settings :as cs]
             [cli.registry :as registry]
@@ -224,20 +225,23 @@
 (defn detect-agy []
   (let [path (agy/hooks-config-path)
         hooks? (agy-hooks-installed? (read-agy-hooks path))
-        registration? (try (boolean (some #{agy/registration-permission}
-                                           (get-in (settings/read-settings (agy/settings-path))
-                                                   [:permissions :allow])))
+        registration? (try (every? (set (get-in (settings/read-settings (agy/settings-path))
+                                                          [:permissions :allow]))
+                                   (agy/registration-permissions))
                            (catch Exception _ false))
+        handoff (try (agy-registration/cleanup!)
+                     (catch Exception _ {:status :unsafe}))
         transport (mcp-transport
                     (try (get-in (settings/read-settings (agy/mcp-config-path))
                                  [:mcpServers :cch])
                          (catch Exception _ nil)))]
     {:agent "agy"
      :present? (fs/exists? (str (home) "/.gemini"))
-     :installed? (and hooks? registration? (fs/executable? (agy/registration-command-path)) (contains? #{:http :stdio} transport))
+     :installed? (and hooks? registration? (= :ok (:status handoff)) (fs/executable? (agy/registration-command-path)) (contains? #{:http :stdio} transport))
      :config path
      :extra {:status-line? (fs/exists? (agy/script-path))
              :hooks-complete? hooks? :registration-permission? registration?
+             :registration-directory handoff
              :registration-command? (fs/executable? (agy/registration-command-path))
              :mcp-transport transport
              :agentapi? (fs/executable? (str (home) "/.gemini/antigravity-cli/bin/agentapi"))}}))

@@ -48,17 +48,34 @@ the messages in order. The dispatcher keeps at most 256 pending AGY messages
 in memory, with a 30-minute lifetime; restarting the dispatcher drops them.
 
 The SessionStart instruction asks an interactive AGY to run
-`cch-agy-register` once **from that session's shell tool**. The installer
-installs this standalone helper beside `cch` and authorizes only this exact
-bootstrap command. The startup instruction uses `BypassSandbox=true` to reach
-the loopback dispatcher. The helper needs no JVM files and enables immediate
-idle wakeup. AGY exposes its
-language-server address and CSRF token to shell tools, but not to lifecycle
-hooks or MCP subprocesses. This explicit registration records those values in
-the owner-only local control database; subsequent idle messages use
-`agentapi send-message` and report `delivery: "queued"`. A resumed session in
-a new process needs the command again. cch never rewrites other shell commands
-to capture these credentials.
+`cch-agy-register` once with `BypassSandbox=false`. The helper uses no network:
+it atomically writes its conversation id, language-server address, and CSRF
+token to `~/.local/state/cch/agy-register/<conversation-id>`. The installer
+creates this dedicated directory with mode 0700 and grants only
+`command(cch-agy-register)` and `write_file(<that directory>)`. Credential files
+have mode 0600. No command needs to leave AGY's sandbox.
+
+The host dispatcher consumes the file on the helper's `PostToolUse`. It reads
+only the filename selected by the trusted hook's conversation id, atomically
+claims it into an ungranted private control-data directory, and rejects
+symlinks, hard links, stale or oversized files, and requires the loopback LS
+listener to belong to the hook's live CLI PID. It then queries that LS for the
+same conversation's metadata. Metadata lookup alone is insufficient: an LS
+can read other persisted conversations too. The file is deleted whether
+validation succeeds or fails; only validated credentials enter the owner-only
+control database. Subsequent idle messages use `agentapi send-message` and
+report `delivery: "queued"`. Passive queueing remains the fallback.
+
+Dispatcher startup and doctor remove leftover handoff files without following
+links. Doctor reports the directory's mode and rejects an unsafe directory.
+Tests and non-default installations can set `CCH_AGY_REGISTER_DIR` to the same
+absolute directory for the helper and dispatcher.
+
+On the tested CLI 1.5.17, `agentMode`, `enableTerminalSandbox`, and `toolPermission`
+are unset. The observed interactive mode is Auto: [AGY's sandbox documentation](https://antigravity.google/docs/sandbox.md)
+says Auto is the default where available since 1.5.7 and enables sandboxing
+even when `enableTerminalSandbox` is unset. The file handoff also works when a
+session's sandbox is disabled; it never requests a bypass or network access.
 
 `cch install --agy` and `cch control install` install the five lifecycle hooks
 and cch's HTTP MCP entry, preserving other named hooks and MCP servers.

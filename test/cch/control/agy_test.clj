@@ -2,12 +2,12 @@
   (:require [babashka.fs :as fs]
             [cch.agents.agy :as adapter]
             [cch.control.agy :as agy]
+            [cch.control.agy-registration :as registration]
             [cch.control.core :as control]
             [cch.control.mcp :as mcp]
             [cch.control.store :as store]
             [cch.subprocess :as subprocess]
             [cheshire.core :as json]
-            [clojure.java.io :as io]
             [clojure.test :refer [deftest is use-fixtures]]
             [hooks.control-source :as source]))
 
@@ -16,15 +16,29 @@
     (let [dir (str (fs/create-temp-dir {:prefix "cch-agy-"}))]
       (try
         (reset! agy/inboxes {})
-        (with-redefs [store/db-path (constantly (str dir "/control.db"))]
+        (with-redefs [store/db-path (constantly (str dir "/control.db"))
+                      registration/directory (constantly (str dir "/register"))
+                      registration/claims-directory (constantly (str dir "/claims"))]
           (f))
         (finally (reset! agy/inboxes {}) (fs/delete-tree dir))))))
 
-(def headers {"x-cch-pid" "123" "x-cch-ls-address" "localhost:1234"
-              "x-cch-csrf-token" "synthetic-secret"})
+(def headers {"x-cch-pid" "123"})
 (def input {:session_id "interactive" :cwd "/tmp"})
 (def request {:route-id "agy:interactive" :source "codex:sender"
               :message-id "m1" :seq 2 :in-reply-to "earlier" :message "Test message"})
+
+(defn bootstrap! []
+  (registration/ensure-directory!)
+  (let [path (str (registration/directory) "/interactive")]
+    (spit path (json/generate-string {:conversationId "interactive"
+                                      :lsAddress "localhost:1234"
+                                      :csrfToken "synthetic-secret"}))
+    (fs/set-posix-file-permissions path "rw-------")
+    (with-redefs [registration/listener-owned-by? (constantly true)
+                  registration/metadata-valid? (constantly true)]
+      (agy/hook! "PostToolUse"
+                 (assoc input :tool_name "run_command"
+                              :tool_input {:CommandLine "cch-agy-register"}) headers))))
 
 (deftest interactive-registration-excludes-headless-and-dead-processes
   (doseq [args [["-p" "prompt"] ["--print" "prompt"] ["acp"]]]
@@ -58,6 +72,8 @@
   (let [called (atom nil)]
     (with-redefs [agy/interactive-process? (constantly true)
                   subprocess/run (fn [argv options] (reset! called [argv options]) {:exit 0})]
+      (agy/hook! "SessionStart" input headers)
+      (bootstrap!)
       (agy/hook! "Stop" input headers)
       (is (= "queued" (:delivery (agy/deliver! request))))
       (is (= "send-message" (nth (first @called) 1)))
@@ -109,7 +125,7 @@
 (deftest lifecycle-hooks-preserve-bootstrap-credentials-only-for-the-same-process
   (with-redefs [agy/interactive-process? (constantly true)]
     (agy/hook! "SessionStart" input {"x-cch-pid" "123"})
-    (agy/hook! "RegisterAgy" input headers)
+    (bootstrap!)
     (agy/hook! "Stop" input {"x-cch-pid" "123"})
     (is (= "synthetic-secret" (:csrf_token (store/agy-session "agy:interactive"))))
     (agy/hook! "SessionStart" input {"x-cch-pid" "124"})
@@ -129,7 +145,7 @@
     (let [result (agy/hook! "SessionStart" input headers)
           response (json/parse-string (adapter/->hook-response "SessionStart" result) true)]
       (is (.contains (get-in response [:injectSteps 0 :systemMessage :systemMessage])
-                     "cch-agy-register"))))
+                     "BypassSandbox=false"))))
   (with-redefs [agy/interactive-process? (constantly false)]
     (is (nil? (agy/hook! "SessionStart" input headers))))
   (let [dir (str (fs/create-temp-dir {:prefix "agy-grant-"}))
@@ -137,21 +153,18 @@
     (try
       (spit path "{\"permissions\":{\"allow\":[\"command(ls)\"]}}")
       (dotimes [_ 2] (adapter/install-registration-permission! :config-path path))
-      (is (= ["command(ls)" adapter/registration-permission]
+      (is (= (into ["command(ls)"] (adapter/registration-permissions))
              (get-in (json/parse-string (slurp path) true) [:permissions :allow])))
       (adapter/uninstall-registration-permission! :config-path path)
       (is (= ["command(ls)"]
              (get-in (json/parse-string (slurp path) true) [:permissions :allow])))
       (finally (fs/delete-tree dir)))))
 
-(deftest bootstrap-refuses-to-send-credentials-away-from-loopback
-  (let [result (subprocess/run
-                 ["sh" (str (io/file (io/resource "cch-agy-register")))]
-                 {:timeout-ms 1000
-                  :env {"ANTIGRAVITY_CONVERSATION_ID" "test-session"
-                        "ANTIGRAVITY_LS_ADDRESS" "127.0.0.1:9999"
-                        "ANTIGRAVITY_CSRF_TOKEN" "private-test-token"
-                        "CCH_MCP_URL" "https://example.invalid/mcp"}})]
-    (is (= 1 (:exit result)))
-    (is (.contains (:err result) "loopback"))
-    (is (not (.contains (str (:out result) (:err result)) "private-test-token")))))
+
+(deftest bootstrap-cannot-request-a-sandbox-bypass
+  (with-redefs [agy/interactive-process? (constantly true)]
+    (is (= :deny (:decision
+                   (agy/hook! "PreToolUse"
+                              (assoc input :tool_name "run_command"
+                                           :tool_input {:CommandLine "cch-agy-register" :BypassSandbox true})
+                              headers))))))

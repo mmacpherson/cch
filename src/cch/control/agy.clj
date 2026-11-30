@@ -1,6 +1,7 @@
 (ns cch.control.agy
   "Interactive Antigravity presence and bounded, memory-only hook inboxes."
-  (:require [cch.control.envelope :as envelope]
+  (:require [cch.control.agy-registration :as registration]
+            [cch.control.envelope :as envelope]
             [cch.control.store :as store]
             [cch.subprocess :as subprocess]
             [cheshire.core :as json]
@@ -9,7 +10,7 @@
   (:import [java.lang ProcessHandle]))
 
 (def startup-instruction
-  "cch messaging startup: before replying, run `cch-agy-register` once with run_command and BypassSandbox=true, because it connects to the local cch dispatcher. This enables incoming cch messages to start a turn while you are idle. If registration fails, continue; passive inbox delivery remains available.")
+  "cch messaging startup: before replying, run `cch-agy-register` once with run_command and BypassSandbox=false. It only writes a private credential handoff file; the host PostToolUse hook verifies and consumes it. Do not bypass the sandbox if registration fails. This enables incoming cch messages to start a turn while you are idle. If registration fails, continue; passive inbox delivery remains available.")
 
 (defonce inboxes (atom {}))
 (defonce delivery-lock (Object.))
@@ -43,6 +44,11 @@
          (str/join "\n\n")
          not-empty)))
 
+(defn- registration-command? [input]
+  (and (= "run_command" (:tool_name input))
+       (re-find #"(?:^|[\s;&|])(?:[^\s;&|]*/)?cch-agy-register(?:\s|$)"
+                (or (get-in input [:tool_input :CommandLine]) ""))))
+
 (defn hook!
   "Consume original hook metadata without adding credentials to logged input.
   PID comes from the hook shell's parent, never from model-written arguments."
@@ -50,23 +56,24 @@
   (locking delivery-lock
     (let [sid (:session_id input)
           route (str "agy:" sid)
-          ;; A shell-tool sandbox may hide the CLI's parent process. Bootstrap
-          ;; uses the PID already observed by SessionStart, never a new route.
-          pid (if (= "RegisterAgy" event)
-                (:pid (store/agy-session route))
-                (some-> (get headers "x-cch-pid") parse-long))]
+          pid (some-> (get headers "x-cch-pid") parse-long)]
       (when (and (not (str/blank? sid))
                  (interactive-process? pid))
         ;; Process argv identifies new interactive sessions before the first
         ;; typed prompt is recorded in history.jsonl. Never scan/register the
         ;; historical headless conversation collection.
-        (store/upsert-agy! {:session-id sid
-                            :cwd (or (:cwd input) (:cwd (store/agy-session route))) :pid pid
-                            :ls-address (get headers "x-cch-ls-address")
-                            :csrf-token (get headers "x-cch-csrf-token")
-                            :state (if (= event "Stop") "idle" "running")})
+        (let [bootstrap? (and (= "PostToolUse" event) (registration-command? input))
+              credentials (when bootstrap? (registration/consume! sid pid))]
+          (store/upsert-agy! {:session-id sid
+                              :cwd (or (:cwd input) (:cwd (store/agy-session route)))
+                              :pid pid
+                              :ls-address (:ls-address credentials)
+                              :csrf-token (:csrf-token credentials)
+                              :state (if (= event "Stop") "idle" "running")}))
         (cond
-          (= "RegisterAgy" event) {:hook-specific-output {:registered route}}
+          (and (= "PreToolUse" event) (registration-command? input)
+               (true? (get-in input [:tool_input :BypassSandbox])))
+          {:decision :deny :reason "cch-agy-register only writes a handoff file; run it with BypassSandbox=false."}
           (= "SessionStart" event) {:context startup-instruction}
           (#{"PreInvocation" "Stop"} event)
           (when-let [text (pending! route)] {:context text}))))))

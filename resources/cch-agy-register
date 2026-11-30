@@ -1,27 +1,22 @@
 #!/bin/sh
-# cch-owned AGY bootstrap: standalone so AGY's shell sandbox needs no JVM files.
+# cch-owned AGY bootstrap: file handoff only; no network or sandbox bypass.
 set -eu
+umask 077
 agy_sid=${ANTIGRAVITY_CONVERSATION_ID:-}
 agy_address=${ANTIGRAVITY_LS_ADDRESS:-}
 agy_csrf=${ANTIGRAVITY_CSRF_TOKEN:-}
+agy_dir=${CCH_AGY_REGISTER_DIR:-$HOME/.local/state/cch/agy-register}
 case "$agy_sid" in ''|*[!a-zA-Z0-9-]*) echo 'Run cch-agy-register from an interactive AGY shell tool.' >&2; exit 1;; esac
 case "$agy_address" in ''|*[!a-zA-Z0-9.:\[\]-]*) echo 'Missing or invalid AGY language-server address.' >&2; exit 1;; esac
 case "$agy_csrf" in ''|*[!a-zA-Z0-9_-]*) echo 'Missing or invalid AGY CSRF token.' >&2; exit 1;; esac
-agy_url=${CCH_MCP_URL:-http://127.0.0.1:8888/mcp}
-agy_url=${agy_url%/}
-agy_base=${agy_url%/mcp}
-agy_host=${agy_base%:*}
-agy_port=${agy_base##*:}
-case "$agy_host" in http://127.0.0.1|http://localhost|http://\[::1\]) ;; *) echo 'cch registration requires a loopback dispatcher URL.' >&2; exit 1;; esac
-case "$agy_port" in ''|*[!0-9]*) echo 'Invalid cch dispatcher port.' >&2; exit 1;; esac
-# Pass credentials through stdin, keeping them off curl's process arguments.
-agy_result=$(
-  printf 'header = "X-CCH-Agent: agy"\nheader = "X-CCH-Ls-Address: %s"\nheader = "X-CCH-Csrf-Token: %s"\n' "$agy_address" "$agy_csrf" |
-    curl --config - -fsS --max-time 5 -H 'Content-Type: application/json' \
-      --data-binary "{\"conversationId\":\"$agy_sid\"}" "$agy_base/dispatch/RegisterAgy"
-)
-if [ "$agy_result" != "{\"registered\":\"agy:$agy_sid\"}" ]; then
-  echo 'AGY registration failed; passive cch inbox delivery remains available.' >&2
-  exit 1
-fi
-printf '%s\n' 'cch AGY idle wakeup registered'
+if [ -L "$agy_dir" ]; then echo 'AGY handoff directory must not be a symlink.' >&2; exit 1; fi
+mkdir -p "$agy_dir"
+chmod 700 "$agy_dir"
+agy_tmp=$(mktemp "$agy_dir/.pending-$agy_sid.XXXXXXXX")
+trap 'test -z "$agy_tmp" || unlink "$agy_tmp"' EXIT HUP INT TERM
+printf '{"conversationId":"%s","lsAddress":"%s","csrfToken":"%s"}\n' \
+  "$agy_sid" "$agy_address" "$agy_csrf" > "$agy_tmp"
+if [ -d "$agy_dir/$agy_sid" ]; then echo 'Invalid AGY handoff destination.' >&2; exit 1; fi
+mv -f "$agy_tmp" "$agy_dir/$agy_sid"
+agy_tmp=
+printf '%s\n' 'cch AGY credential handoff written'

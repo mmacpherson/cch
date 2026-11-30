@@ -135,7 +135,7 @@
          agy (cond-> (provider-report "agy" (command-version run-command "agy") sessions errors)
                agy-config (assoc :configuration
                                   (select-keys (:extra (agy-config))
-                                               [:hooks-complete? :registration-permission? :registration-command? :mcp-transport :agentapi?])))
+                                               [:hooks-complete? :registration-permission? :registration-command? :registration-directory :mcp-transport :agentapi?])))
          config (when (= :configured (:status pairing)) (pairing-config))
          supervision (cond-> (runner-status)
                        (and config runner-health)

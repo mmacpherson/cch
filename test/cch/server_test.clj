@@ -9,6 +9,7 @@
             [hato.client :as http]
             [cch.config-db :as cdb]
             [cch.control.agy]
+            [cch.control.agy-registration :as registration]
             [cch.control.store]
             [cch.control.mcp-http]
             [cch.subprocess :as subprocess]
@@ -696,6 +697,7 @@
 (deftest agy-registration-inbox-and-preinvocation-share-the-dispatcher
   (let [route "agy:dispatch-integration"
         control-path (str *tmp-db* ".control")
+        registration-path (str *tmp-db* ".register")
         input {:conversationId "dispatch-integration" :cwd "/tmp"}
         headers {"Content-Type" "application/json" "X-CCH-Agent" "agy" "X-CCH-Pid" "123"}
         url (str "http://127.0.0.1:" *port*)
@@ -705,6 +707,10 @@
                         :body (json/parse-string true)))]
     (with-redefs [cch.control.agy/interactive-process? (constantly true)
                   cch.control.store/db-path (constantly control-path)
+                  registration/directory (constantly registration-path)
+                  registration/claims-directory (constantly (str registration-path "-claims"))
+                  registration/listener-owned-by? (constantly true)
+                  registration/metadata-valid? (constantly true)
                   cch.control.mcp-http/load-tokens (constantly {"test-agy" "agy"})]
       (is (.contains (get-in (post-hook "SessionStart") [:injectSteps 0 :systemMessage :systemMessage])
                      "cch-agy-register"))
@@ -715,9 +721,14 @@
                       :env {"ANTIGRAVITY_CONVERSATION_ID" "dispatch-integration"
                             "ANTIGRAVITY_LS_ADDRESS" "127.0.0.1:9999"
                             "ANTIGRAVITY_CSRF_TOKEN" "private-test-token"
-                            "CCH_MCP_URL" (str url "/mcp")}})]
+                            "CCH_AGY_REGISTER_DIR" registration-path}})]
         (is (zero? (:exit result)) (:err result))
-        (is (= "cch AGY idle wakeup registered\n" (:out result)))
+        (is (= "cch AGY credential handoff written\n" (:out result)))
+        (http/post (str url "/dispatch/PostToolUse")
+                   {:headers headers
+                    :body (json/generate-string
+                            (assoc input :toolCall {:name "run_command"
+                                                    :args {:CommandLine "cch-agy-register"}}))})
         (is (= "private-test-token"
                (:csrf_token (cch.control.store/agy-session route)))))
       (is (= 401 (:status (http/post (str url "/control/agy/inbox")

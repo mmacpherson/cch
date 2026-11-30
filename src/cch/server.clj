@@ -23,6 +23,7 @@
             [cch.config :as config]
             [cch.agents.agy :as agy]
             [cch.control.agy :as agy-control]
+            [cch.control.agy-registration :as agy-registration]
             [cch.config-db :as cdb]
             [cch.activity-trace :as activity-trace]
             [cch.control.core :as control]
@@ -1440,6 +1441,8 @@
   processes (see cch.spawn-health); -main exits so the service restarts."
   [{:keys [port host nrepl-port on-spawn-failure] :or {port 8888}}]
   (registry/validate-registry!)
+  (try (agy-registration/cleanup!)
+       (catch Exception _ (binding [*out* *err*] (println "cch: AGY handoff cleanup failed"))))
   (log/start-writer!)
   (db/open-db!)
   ;; Provision bearer tokens so the shared /mcp endpoint is live once serve is

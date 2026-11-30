@@ -47,7 +47,9 @@
    ;; and `rm -rf /` x328 accumulated before anyone noticed. A property
    ;; rather than an env var because the JVM cannot set its own env, so
    ;; this holds however the tests are started.
-   :jvm-opts    ["-Dcch.db.path=target/test-events.db"
+   :jvm-opts    ["-Dcch.agy.registration.dir=target/test-agy-register"
+                 "-Dcch.agy.registration.claims.dir=target/test-agy-claims"
+                 "-Dcch.db.path=target/test-events.db"
                  "-Dcch.control.db.path=target/test-control.db"
                  "-Dcch.config.path=target/test-config.yaml"
                  "-Dcch.control.pairing.path=target/test-control-runner.json"
