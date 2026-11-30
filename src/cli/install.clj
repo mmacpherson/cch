@@ -13,6 +13,8 @@
   the web UI's config CRUD, not via install/uninstall."
   (:require [babashka.process :as p]
             [cch.agents.agy :as agy]
+            [cch.control.mcp-http :as mcp-http]
+            [cch.control.mcp-tokens :as mcp-tokens]
             [cch.agents.codex :as codex]
             [cch.config-db :as cdb]
             [cch.db :as db]
@@ -117,6 +119,10 @@
     (print-server-warning-if-down)))
 
 (defn- run-agy-install! []
+  (agy/install-registration-permission!)
+  (agy/install-registration-command!)
+  (agy/install-mcp! {:url (mcp-http/endpoint-url)
+                    :token (mcp-tokens/token-for (mcp-tokens/ensure-tokens!) "agy")})
   (let [{:keys [path script]} (agy/install!)]
     (println (format "Installed cch AGY usage capture to %s" path))
     (println (format "  status-line adapter: %s" script))
@@ -204,6 +210,9 @@
 
     agy
     (do
+      (agy/uninstall-mcp!)
+      (agy/uninstall-registration-permission!)
+      (agy/uninstall-registration-command!)
       (let [{:keys [path restored]} (agy/uninstall!)]
         (println (format "Uninstalled cch AGY usage capture from %s" path))
         (println (if restored

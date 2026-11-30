@@ -72,7 +72,7 @@
                     :ns          "hooks.control-source"
                     :event       "PreToolUse"
                     :matcher     "^mcp__cch__(send_message|set_session_alias)$"
-                    :description "Binds Claude cch messages to the sending session"}
+                    :description "Binds Claude and AGY cch messages to the sending session"}
    "codex-usage-capture"
                    {:type        :code
                     :ns          "hooks.codex-usage-capture"

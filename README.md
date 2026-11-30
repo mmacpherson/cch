@@ -83,10 +83,13 @@ cch install-service
 ```
 
 `cch install --all` detects available providers and installs cch-owned lifecycle
-observation entries. `cch control install` adds automatic Claude/Codex session
+observation entries. `cch control install` adds automatic Claude/Codex/AGY session
 registration and their narrowly scoped MCP routing tools. Neither command
 enables a provider's proprietary Remote Control feature, copies provider
-credentials, or requires per-session pairing.
+credentials between machines, or requires per-session pairing.
+AGY startup registration captures its own local language-server credentials;
+see [agent messaging](docs/agent-messaging.md) for its explicit registration
+command and passive-delivery fallback.
 
 `scripts/install` deploys each build into its own directory under
 `~/.local/share/cch/runtimes/`, switches the `runtime` symlink atomically, and

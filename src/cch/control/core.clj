@@ -1,6 +1,7 @@
 (ns cch.control.core
   "Agent-agnostic session directory and safe text-message router."
-  (:require [cch.control.claude :as claude]
+  (:require [cch.control.agy :as agy]
+            [cch.control.claude :as claude]
             [cch.control.codex :as codex]
             [cch.control.naming :as naming]
             [cch.control.remote :as remote]
@@ -27,10 +28,11 @@
   other agent family; adapter errors are returned alongside the list."
   []
   (let [claude-result (safe-call "claude" claude/sessions)
-        codex-result  (safe-call "codex" codex/sessions)]
-    {:sessions (->> (concat (:sessions claude-result) (:sessions codex-result))
+        codex-result  (safe-call "codex" codex/sessions)
+        agy-result (safe-call "agy" agy/sessions)]
+    {:sessions (->> (concat (:sessions claude-result) (:sessions codex-result) (:sessions agy-result))
                     (mapv naming/present-session))
-     :errors (vec (keep :error [claude-result codex-result]))}))
+     :errors (vec (keep :error [claude-result codex-result agy-result]))}))
 
 (defn- remote-presence []
   (when-let [config (remote/config)]
@@ -79,6 +81,9 @@
 
 (defn inferred-source []
   (cond
+    (not (str/blank? (System/getenv "ANTIGRAVITY_CONVERSATION_ID")))
+    (str "agy:" (System/getenv "ANTIGRAVITY_CONVERSATION_ID"))
+
     (not (str/blank? (System/getenv "CLAUDE_CODE_SESSION_ID")))
     (str "claude:" (System/getenv "CLAUDE_CODE_SESSION_ID"))
 
@@ -195,6 +200,10 @@
          (cond-> (codex/send! native)
            (:seq envelope) (assoc :seq (:seq envelope)))
 
+         (str/starts-with? target "agy:")
+         (cond-> (agy/send! native)
+           (:seq envelope) (assoc :seq (:seq envelope)))
+
          :else
          (throw (ex-info (str "Unsupported target route: " target)
                          {:type :unsupported-agent :target target}))))))
@@ -229,6 +238,9 @@
          "app-server: start or resume them with `codex --remote unix://`, after "
          "`cch control install` has set that server up.")
 
+    (str/starts-with? source "agy:")
+    " AGY sessions register through cch's SessionStart hook; run `cch control install` and start an interactive AGY session."
+
     :else nil))
 
 (defn- inferred-source-note
@@ -237,6 +249,7 @@
   [source]
   (str "cch inferred the source " source " from this "
        (cond (str/starts-with? source "codex:") "Codex"
+             (str/starts-with? source "agy:") "AGY"
              :else "Claude")
        " session's environment. If you are sending by hand rather than as that "
        "session, pass `--source operator` explicitly."))

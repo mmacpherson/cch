@@ -69,3 +69,16 @@
       (reset! seen :unset)
       (is (= :ok (handler {})))
       (is (nil? @seen)))))
+
+(deftest agy-does-not-wait-for-an-unused-server-event-stream
+  (with-redefs [mcp-http/load-tokens (constantly {"agy-token" "agy" "claude-token" "claude"})]
+    (let [delegate (fn [_] {:status 299})]
+      (is (= 405 (:status (mcp-http/handle
+                           {:request-method :get :headers {"authorization" "Bearer agy-token"}}
+                           delegate))))
+      (is (= 299 (:status (mcp-http/handle
+                           {:request-method :post :headers {"authorization" "Bearer agy-token"}}
+                           delegate))))
+      (is (= 299 (:status (mcp-http/handle
+                           {:request-method :get :headers {"authorization" "Bearer claude-token"}}
+                           delegate)))))))

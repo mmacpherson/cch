@@ -16,7 +16,7 @@ sender cannot forge:
 
 - **from** is the sending session's route, verified by cch. A trusted
   PreToolUse hook observes the real session before the tool runs: Codex's
-  binding hook, or the dispatcher's `control-source` hook for Claude. A sender
+  binding hook, or the dispatcher's `control-source` hook for Claude and AGY. A sender
   without a session (a person at the CLI or the web switchboard) shows as
   `operator`, and replies cannot be routed to it.
 - **id** is the message id. Retrying with the same id is idempotent.
@@ -36,12 +36,44 @@ that turn. An idle session has it queued, which starts a turn. The
 `send_message` result reports `delivery: "steered"` or `"queued"` for Codex,
 and `seq` for every message.
 
+AGY interactive sessions register through `SessionStart`; headless `agy -p`
+runs do not enter the session directory. Running sessions receive inbox text
+at the next `PreInvocation`. `Stop` checks for messages that arrived at the
+end of a turn and continues once with those messages.
+
+Before startup registration succeeds, an idle AGY uses passive delivery. The
+result says
+`status: "queued", delivery: "waiting-for-turn"`. Its next model call receives
+the messages in order. The dispatcher keeps at most 256 pending AGY messages
+in memory, with a 30-minute lifetime; restarting the dispatcher drops them.
+
+The SessionStart instruction asks an interactive AGY to run
+`cch-agy-register` once **from that session's shell tool**. The installer
+installs this standalone helper beside `cch` and authorizes only this exact
+bootstrap command. The startup instruction uses `BypassSandbox=true` to reach
+the loopback dispatcher. The helper needs no JVM files and enables immediate
+idle wakeup. AGY exposes its
+language-server address and CSRF token to shell tools, but not to lifecycle
+hooks or MCP subprocesses. This explicit registration records those values in
+the owner-only local control database; subsequent idle messages use
+`agentapi send-message` and report `delivery: "queued"`. A resumed session in
+a new process needs the command again. cch never rewrites other shell commands
+to capture these credentials.
+
+`cch install --agy` and `cch control install` install the five lifecycle hooks
+and cch's HTTP MCP entry, preserving other named hooks and MCP servers.
+AGY prompts for MCP permission according to its own settings. A headless test
+can explicitly allow cch tools with
+`--settings '{"permissions":{"allow":["mcp(cch/*)"]}}'`; this does not make
+headless sessions routable. AGY's optional GET event stream is declined so its
+client can finish connecting using request/response POST.
+
 cch reports submission to the provider, not reading. A recipient can still be
 busy for a while before it acts, so treat the reply as the receipt.
 
 ## Sending by hand
 
-`cch control send` run inside a Claude or Codex session infers that session as
+`cch control send` run inside a Claude, Codex, or AGY session infers that session as
 the source, so the message is attributed to the agent. To send as yourself
 from such a shell, say so explicitly:
 

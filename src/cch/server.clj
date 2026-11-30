@@ -22,6 +22,7 @@
             [nrepl.server :as nrepl]
             [cch.config :as config]
             [cch.agents.agy :as agy]
+            [cch.control.agy :as agy-control]
             [cch.config-db :as cdb]
             [cch.activity-trace :as activity-trace]
             [cch.control.core :as control]
@@ -604,7 +605,8 @@
           effective (config/load-effective-config cwd)
           candidates (get event-idx event [])
           apps      (applicable-hooks candidates (:tool_name input) effective)
-          results   (mapv #(run-hook % input event) apps)
+          results   (cond-> (mapv #(run-hook % input event) apps)
+                      (= agent "agy") (conj (agy-control/hook! event input (:headers req))))
           reconciled (reconcile results)
           ;; AGY's hook stdout contract differs from Claude/Codex: an empty
           ;; PreToolUse response reads as a deny, so build its response shape
@@ -624,7 +626,10 @@
       ;; dispatcher bug degrades to no-op logging rather than blocking tools.
       {:status  200
        :headers {"Content-Type" "application/json"}
-       :body    "{}"})))
+       :body    (if (and (= event "PreToolUse")
+                               (= "agy" (get-in req [:headers "x-cch-agent"])))
+                      "{\"decision\":\"allow\"}"
+                      "{}")})))
 
 (defn- parse-query
   "Parse httpkit's :query-string into a keyword-keyed map. {} when blank."
@@ -1287,6 +1292,15 @@
   (let [{:keys [request-method uri]} req
         [_ dispatch-event] (re-matches #"/dispatch/(.+)" uri)]
     (cond
+      (and (= request-method :post) (= uri "/control/agy/inbox"))
+      (if (= "agy" (mcp-http/resolve-caller (mcp-http/load-tokens) req))
+        (try
+          {:status 200 :headers {"Content-Type" "application/json"}
+           :body (json/generate-string
+                   (agy-control/deliver! (json/parse-string (slurp (:body req)) true)))}
+          (catch Exception _ {:status 409 :body "AGY delivery failed"}))
+        {:status 401 :body "Unauthorized"})
+
       (and (= request-method :post) dispatch-event)
       (handle-dispatch event-idx dispatch-event req)
 

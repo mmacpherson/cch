@@ -116,7 +116,13 @@
        ;; thread-local binding: plumcp dispatches the tool on a session-worker
        ;; thread, so a binding here would not reach it. mcp/caller-binding-
        ;; methods-wrapper reads this key and binds *caller-override* there.
-       (delegate (rt/upsert-runtime req {mcp/runtime-caller-key caller}))
+       ;; AGY's Go client opens GET before sending initialized. With no
+       ;; server-originated events to flush, the optional SSE stream waits
+       ;; indefinitely. Decline it for AGY; request/response POST still carries
+       ;; every cch tool and other providers retain their existing stream.
+       (if (and (= "agy" caller) (= :get (:request-method req)))
+         {:status 405 :headers {"Allow" "POST, DELETE"} :body ""}
+         (delegate (rt/upsert-runtime req {mcp/runtime-caller-key caller})))
        {:status 401
         :headers {"WWW-Authenticate" "Bearer" "Content-Type" "text/plain"}
         :body "unauthorized"})

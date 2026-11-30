@@ -130,7 +130,10 @@
 (deftest control-uninstall-is-scoped-and-idempotent
   (let [dir (fs/create-temp-dir {:prefix "cch-uninstall-"})
         paths {:codex-path (str dir "/config.toml") :claude-path (str dir "/claude.json")
-               :settings-path (str dir "/settings.json") :env-path (str dir "/codex-mcp.env")}
+               :settings-path (str dir "/settings.json") :env-path (str dir "/codex-mcp.env")
+               :agy-path (str dir "/agy-mcp.json")
+               :agy-settings-path (str dir "/agy-settings.json")
+               :agy-command-path (str dir "/cch-agy-register")}
         other {:command "other-mcp"}
         claude {:mcpServers {:cch {:type "http" :url "http://127.0.0.1:8888/mcp"} :other other}
                 :projects {:example {:unchanged true}}}
@@ -200,7 +203,10 @@
 (deftest uninstall-never-directly-edits-claude-state-when-cli-unavailable-or-fails
   (let [dir (fs/create-temp-dir {:prefix "cch-uninstall-"})
         paths {:codex-path (str dir "/config.toml") :claude-path (str dir "/claude.json")
-               :settings-path (str dir "/settings.json") :env-path (str dir "/codex-mcp.env")}
+               :settings-path (str dir "/settings.json") :env-path (str dir "/codex-mcp.env")
+               :agy-path (str dir "/agy-mcp.json")
+               :agy-settings-path (str dir "/agy-settings.json")
+               :agy-command-path (str dir "/cch-agy-register")}
         content (json/generate-string {:mcpServers {:cch {:url "http://127.0.0.1:8888/mcp"}}})]
     (try
       (spit (:claude-path paths) content)
@@ -219,7 +225,10 @@
 (deftest control-uninstall-preserves-unknown-server-and-preflights-json
   (let [dir (fs/create-temp-dir {:prefix "cch-uninstall-"})
         paths {:codex-path (str dir "/config.toml") :claude-path (str dir "/claude.json")
-               :settings-path (str dir "/settings.json") :env-path (str dir "/codex-mcp.env")}
+               :settings-path (str dir "/settings.json") :env-path (str dir "/codex-mcp.env")
+               :agy-path (str dir "/agy-mcp.json")
+               :agy-settings-path (str dir "/agy-settings.json")
+               :agy-command-path (str dir "/cch-agy-register")}
         codex "[mcp_servers.cch]\ncommand = 'other-mcp'\n"
         claude {:mcpServers {:cch {:command "other-mcp" :args []}}}]
     (try

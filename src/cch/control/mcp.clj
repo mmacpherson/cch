@@ -53,7 +53,7 @@
 (def ^:private hook-bound-callers
   "Caller kinds whose trusted PreToolUse hook injects a source proof: the
   Codex binding hook, and the dispatcher's control-source hook for Claude."
-  #{"codex" "claude"})
+  #{"codex" "claude" "agy"})
 
 (defn- claude-source
   "A Claude caller's route. Over HTTP the MCP server shares no environment
@@ -148,7 +148,7 @@
 
 (defn ^{:mcp-name "list_sessions" :mcp-type :tool}
   list-sessions
-  "List active native Claude and Codex sessions. Credentials and transcript
+  "List active native Claude, Codex, and AGY sessions. Credentials and transcript
   content are never returned. Adapter failures appear in the errors array."
   [_]
   (tool-result (control/list-sessions)))
@@ -186,6 +186,9 @@
         arguments (validate-send-arguments! arguments caller)
         {:keys [target message message_id in_reply_to source_proof]} arguments
         source (case caller
+                 "agy" (codex-binding/claim-source!
+                         {:agent "agy" :source-proof source_proof :target target
+                          :message-id message_id :message message})
                  "codex" (codex-binding/claim-source!
                            {:source-proof source_proof
                             :target target
@@ -220,6 +223,8 @@
         arguments (validate-alias-arguments! arguments caller)
         {:keys [alias source_proof]} arguments
         route-id (case caller
+                   "agy" (codex-binding/claim-alias-source!
+                           {:agent "agy" :source-proof source_proof :alias alias})
                    "codex" (codex-binding/claim-alias-source!
                              {:source-proof source_proof :alias alias})
                    "claude" (or (claude-source codex-binding/claim-alias-source!
@@ -253,7 +258,7 @@
    (ss/make-server-options
      (cond-> {:primitives {:tools tools}
               :info (es/make-info "cch native control plane" "0.2.0"
-                                  "Local native Claude/Codex session routing")
+                                  "Local native Claude/Codex/AGY session routing")
               :mcp-methods-wrapper caller-binding-methods-wrapper}
        traffic-logger (assoc :traffic-logger traffic-logger)))))
 

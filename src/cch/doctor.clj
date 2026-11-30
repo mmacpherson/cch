@@ -30,7 +30,7 @@
   [entry]
   (cond
     (not (map? entry)) :absent
-    (string? (:url entry)) :http
+    (or (string? (:url entry)) (string? (:serverUrl entry))) :http
     (string? (:command entry)) :stdio
     :else :unknown))
 
@@ -92,9 +92,24 @@
                (str/includes? s "X-CCH-Agent: codex"))))))
 
 (defn agy-hooks-installed?
-  "True if a parsed agy hooks.json (string keys) carries cch's dispatcher key."
+  "True when every required AGY event has a usable cch dispatcher handler."
   [hooks-json]
-  (contains? (or hooks-json {}) agy/hook-key))
+  (let [installed (get hooks-json agy/hook-key)]
+    (and (map? installed)
+         (not= false (get installed "enabled"))
+         (every? (fn [event]
+                   (let [entry (first (get installed event))
+                         handler (if (#{"PreToolUse" "PostToolUse"} event)
+                                   (when (= "*" (get entry "matcher"))
+                                     (first (get entry "hooks")))
+                                   entry)
+                         command (get handler "command")]
+                     (and (= "command" (get handler "type"))
+                          (string? command)
+                          (str/includes? command "X-CCH-Agent: agy")
+                          (str/includes? command "X-CCH-Pid:")
+                          (str/ends-with? command (str "/dispatch/" event)))))
+                 ["SessionStart" "PreInvocation" "PreToolUse" "PostToolUse" "Stop"]))))
 
 (defn codex-trusted-projects
   "Set of project paths marked `trust_level = \"trusted\"` in a codex
@@ -207,12 +222,25 @@
                   :cwd-trusted?     (path-covered-by? trusted cwd)}}))
 
 (defn detect-agy []
-  (let [path (agy/hooks-config-path)]
-    {:agent      "agy"
-     :present?   (fs/exists? (str (home) "/.gemini"))
-     :installed? (agy-hooks-installed? (read-agy-hooks path))
-     :config     path
-     :extra      {:status-line? (fs/exists? (agy/script-path))}}))
+  (let [path (agy/hooks-config-path)
+        hooks? (agy-hooks-installed? (read-agy-hooks path))
+        registration? (try (boolean (some #{agy/registration-permission}
+                                           (get-in (settings/read-settings (agy/settings-path))
+                                                   [:permissions :allow])))
+                           (catch Exception _ false))
+        transport (mcp-transport
+                    (try (get-in (settings/read-settings (agy/mcp-config-path))
+                                 [:mcpServers :cch])
+                         (catch Exception _ nil)))]
+    {:agent "agy"
+     :present? (fs/exists? (str (home) "/.gemini"))
+     :installed? (and hooks? registration? (fs/executable? (agy/registration-command-path)) (contains? #{:http :stdio} transport))
+     :config path
+     :extra {:status-line? (fs/exists? (agy/script-path))
+             :hooks-complete? hooks? :registration-permission? registration?
+             :registration-command? (fs/executable? (agy/registration-command-path))
+             :mcp-transport transport
+             :agentapi? (fs/executable? (str (home) "/.gemini/antigravity-cli/bin/agentapi"))}}))
 
 (defn detect-agents
   "Per-agent detection for this box. `cwd` scopes codex's directory-trust
@@ -255,7 +283,8 @@
         :else
         "trust: ⚠ no trusted codex projects — run codex interactively once here to trust"))
     (= agent "agy")
-    (if (:status-line? extra) "status-line adapter linked" "—")
+    (str "MCP: " (name (:mcp-transport extra :absent))
+         "; idle wakeup: startup registration enabled")
     :else "—"))
 
 (defn- dot [ok?] (if ok? "●" "○"))

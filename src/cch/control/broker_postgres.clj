@@ -212,6 +212,12 @@
     :else (throw (ex-info "Unsupported Postgres timestamp value"
                           {:type :invalid-database-value}))))
 
+(defn migration-12-statements [schema]
+  [(str "ALTER TABLE " (table (schema-name schema) "sessions")
+        " DROP CONSTRAINT IF EXISTS sessions_agent_check")
+   (str "ALTER TABLE " (table (schema-name schema) "sessions")
+        " ADD CONSTRAINT sessions_agent_check CHECK (agent IN ('claude','codex','agy'))")])
+
 (defn- rows [connectable statement]
   (jdbc/execute! connectable statement
                  {:builder-fn rs/as-unqualified-lower-maps}))
@@ -276,7 +282,11 @@
         (when-not (contains? applied 11)
           (doseq [statement (migration-11-statements schema)]
             (jdbc/execute! tx [statement]))
-          (jdbc/execute! tx [(str "INSERT INTO " migrations " (version) VALUES (11)")]))))
+          (jdbc/execute! tx [(str "INSERT INTO " migrations " (version) VALUES (11)")]))
+        (when-not (contains? applied 12)
+          (doseq [statement (migration-12-statements schema)]
+            (jdbc/execute! tx [statement]))
+          (jdbc/execute! tx [(str "INSERT INTO " migrations " (version) VALUES (12)")]))))
     true))
 
 (defn datasource

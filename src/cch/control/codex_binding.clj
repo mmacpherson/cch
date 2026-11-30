@@ -90,10 +90,15 @@
 
 (defn- unbound [agent]
   (ex-info
-    (if (= "claude" agent)
+    (cond
+      (= "claude" agent)
       (str "Claude caller identity is missing, expired, mismatched, or already used. "
            "Make sure cch's hook dispatcher is running and the control-source hook "
            "is enabled, then retry.")
+      (= "agy" agent)
+      (str "AGY caller identity is missing, expired, mismatched, or already used. "
+           "Run `cch control install` and check that the control-source hook is enabled.")
+      :else
       (str "Codex caller identity is missing, expired, mismatched, or already used. "
            "Run `cch control install`, restart the Codex session, and retry."))
     {:type :unbound-codex-source :agent agent}))

@@ -25,7 +25,10 @@
   {:dbtype "sqlite" :dbname (db-path)})
 
 (def ^:private schema
-  [(str "CREATE TABLE IF NOT EXISTS control_sessions ("
+  [(str "CREATE TABLE IF NOT EXISTS control_agy_sessions ("
+        "route_id TEXT PRIMARY KEY, native_id TEXT NOT NULL, cwd TEXT, pid INTEGER,"
+        "ls_address TEXT, csrf_token TEXT, state TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+   (str "CREATE TABLE IF NOT EXISTS control_sessions ("
         "route_id TEXT PRIMARY KEY, agent TEXT NOT NULL, native_id TEXT NOT NULL,"
         "cwd TEXT, name TEXT, socket_path TEXT, auth_token TEXT, pid INTEGER,"
         "transcript_path TEXT, native_url TEXT,"
@@ -343,3 +346,21 @@
           (execute!
             ["SELECT source FROM control_codex_alias_bindings WHERE tool_use_id=?"
              tool-use-id]))))))
+
+(defn upsert-agy! [{:keys [session-id cwd pid ls-address csrf-token state]}]
+  (let [route (str "agy:" session-id)]
+    (execute! [(str "INSERT INTO control_agy_sessions VALUES (?,?,?,?,?,?,?,?) "
+                   "ON CONFLICT(route_id) DO UPDATE SET cwd=excluded.cwd, pid=excluded.pid, "
+                   "ls_address=CASE WHEN control_agy_sessions.pid=excluded.pid "
+                   "THEN COALESCE(excluded.ls_address,control_agy_sessions.ls_address) ELSE excluded.ls_address END, "
+                   "csrf_token=CASE WHEN control_agy_sessions.pid=excluded.pid "
+                   "THEN COALESCE(excluded.csrf_token,control_agy_sessions.csrf_token) ELSE excluded.csrf_token END, "
+                   "state=excluded.state, updated_at=excluded.updated_at")
+               route session-id cwd pid ls-address csrf-token state (System/currentTimeMillis)])
+    route))
+
+(defn agy-sessions []
+  (execute! ["SELECT route_id, native_id, cwd, pid, state, updated_at FROM control_agy_sessions"]))
+
+(defn agy-session [route]
+  (first (execute! ["SELECT * FROM control_agy_sessions WHERE route_id=?" route])))

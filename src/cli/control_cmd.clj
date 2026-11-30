@@ -1,6 +1,7 @@
 (ns cli.control-cmd
   "CLI entrypoint for native multi-agent session routing."
-  (:require [cch.control.claude :as claude]
+  (:require [cch.agents.agy :as agy]
+            [cch.control.claude :as claude]
             [cch.control.broker :as broker]
             [cch.control.broker-api :as broker-api]
             [cch.control.broker-http :as broker-http]
@@ -205,6 +206,13 @@
     ;; Mint (or reuse) the per-agent bearer tokens once; both agents point at
     ;; the shared HTTP MCP endpoint on `cch serve`.
     (let [tokens (mcp-tokens/ensure-tokens!)]
+      (when (command-available? "agy")
+        (agy/install-hooks!)
+        (agy/install-registration-permission!)
+        (agy/install-registration-command!)
+        (agy/install-mcp! {:url (mcp-http/endpoint-url)
+                          :token (mcp-tokens/token-for tokens "agy")})
+        (println "AGY lifecycle hooks and MCP: installed"))
       (doseq [agent [:claude :codex]
               :let [status (install-mcp! agent codex-home cch-bin pairing-path
                                          revision tokens)]]
@@ -312,7 +320,7 @@
   "Remove only control-owned MCP entries, registration and exact tool grants.
   Paths are injectable; services, dispatcher hooks and unrelated config remain."
   ([] (uninstall-control! {}))
-  ([{:keys [codex-path claude-path settings-path env-path]}]
+  ([{:keys [codex-path claude-path settings-path env-path agy-path agy-settings-path agy-command-path]}]
    (let [claude-path (or claude-path (doctor/claude-mcp-config-path))
          data (read-control-json claude-path)
          settings-path (or settings-path (settings/global-settings-path))
@@ -325,6 +333,9 @@
          _ (when-not (= settings-data cleaned) (write-control-json! settings-path cleaned))
          env-path (or env-path (codex-service/env-file-path (System/getProperty "user.home")))
          env-existed? (fs/exists? env-path)]
+     (agy/uninstall-mcp! :config-path agy-path)
+     (agy/uninstall-registration-permission! :config-path agy-settings-path)
+     (agy/uninstall-registration-command! :command-path agy-command-path)
      (codex-service/remove-env-file! env-path)
      {:codex codex-result
       :claude (cond-> {:mcp-removed? claude-removed? :preserved-mcp? (boolean (and entry (not claude-removed?)))}

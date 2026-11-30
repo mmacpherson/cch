@@ -8,6 +8,11 @@
             [babashka.process :as p]
             [hato.client :as http]
             [cch.config-db :as cdb]
+            [cch.control.agy]
+            [cch.control.store]
+            [cch.control.mcp-http]
+            [cch.subprocess :as subprocess]
+            [clojure.java.io :as io]
             [cch.db :as db]
             [cch.events :as cch-events]
             [cch.log :as log]
@@ -687,3 +692,42 @@
 
 (deftest doctor-reads-the-bind-report
   (is (= ["127.0.0.1"] ((requiring-resolve 'cch.doctor/server-bind) "127.0.0.1" *port*))))
+
+(deftest agy-registration-inbox-and-preinvocation-share-the-dispatcher
+  (let [route "agy:dispatch-integration"
+        control-path (str *tmp-db* ".control")
+        input {:conversationId "dispatch-integration" :cwd "/tmp"}
+        headers {"Content-Type" "application/json" "X-CCH-Agent" "agy" "X-CCH-Pid" "123"}
+        url (str "http://127.0.0.1:" *port*)
+        post-hook (fn [event]
+                    (-> (http/post (str url "/dispatch/" event)
+                                   {:headers headers :body (json/generate-string input)})
+                        :body (json/parse-string true)))]
+    (with-redefs [cch.control.agy/interactive-process? (constantly true)
+                  cch.control.store/db-path (constantly control-path)
+                  cch.control.mcp-http/load-tokens (constantly {"test-agy" "agy"})]
+      (is (.contains (get-in (post-hook "SessionStart") [:injectSteps 0 :systemMessage :systemMessage])
+                     "cch-agy-register"))
+      (is (= route (:route_id (cch.control.store/agy-session route))))
+      (let [result (subprocess/run
+                     ["sh" (str (io/file (io/resource "cch-agy-register")))]
+                     {:timeout-ms 10000
+                      :env {"ANTIGRAVITY_CONVERSATION_ID" "dispatch-integration"
+                            "ANTIGRAVITY_LS_ADDRESS" "127.0.0.1:9999"
+                            "ANTIGRAVITY_CSRF_TOKEN" "private-test-token"
+                            "CCH_MCP_URL" (str url "/mcp")}})]
+        (is (zero? (:exit result)) (:err result))
+        (is (= "cch AGY idle wakeup registered\n" (:out result)))
+        (is (= "private-test-token"
+               (:csrf_token (cch.control.store/agy-session route)))))
+      (is (= 401 (:status (http/post (str url "/control/agy/inbox")
+                                    {:body "{}" :throw-exceptions false}))))
+      (let [response (http/post (str url "/control/agy/inbox")
+                                {:headers {"Authorization" "Bearer test-agy"}
+                                 :body (json/generate-string
+                                         {:route-id route :source "operator"
+                                          :message-id "dispatch-message" :message "Integration ping"})})]
+        (is (= "steered" (:delivery (json/parse-string (:body response) true)))))
+      (is (.contains (get-in (post-hook "PreInvocation") [:injectSteps 0 :userMessage])
+                     "Integration ping"))
+      (is (= {} (post-hook "PreInvocation"))))))

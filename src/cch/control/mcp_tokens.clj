@@ -17,7 +17,7 @@
 (def caller-kinds
   "Agent kinds that get a distinct token. Mirrors the CCH_MCP_CALLER values the
   stdio transport uses."
-  ["codex" "claude"])
+  ["codex" "claude" "agy"])
 
 (defonce ^:private secure-random (SecureRandom.))
 

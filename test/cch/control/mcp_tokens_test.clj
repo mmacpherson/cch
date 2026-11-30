@@ -27,7 +27,7 @@
     (fn [path]
       (let [t1 (tokens/ensure-tokens! path)]
         (testing "a token per caller kind, readable back through the loader"
-          (is (= #{"codex" "claude"} (set (vals t1))))
+          (is (= #{"codex" "claude" "agy"} (set (vals t1))))
           (is (= t1 (mcp-http/parse-tokens (slurp path)))))
         (testing "owner-only permissions"
           (when (fs/exists? path)
@@ -46,5 +46,5 @@
       (spit path "{\"existing-codex\":\"codex\"}")
       (let [t (tokens/ensure-tokens! path)]
         (is (= "codex" (get t "existing-codex")) "existing token preserved")
-        (is (= #{"codex" "claude"} (set (vals t))))
+        (is (= #{"codex" "claude" "agy"} (set (vals t))))
         (is (some? (tokens/token-for t "claude")))))))

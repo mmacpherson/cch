@@ -29,8 +29,10 @@
   exited in time is killed with its descendants and an ex-info of type
   :subprocess-timeout is thrown; long-lived loops must always pass one."
   ([argv] (run argv nil))
-  ([argv {:keys [timeout-ms]}]
-   (let [process (.start (ProcessBuilder. ^java.util.List (vec argv)))
+  ([argv {:keys [timeout-ms env]}]
+   (let [builder (ProcessBuilder. ^java.util.List (vec argv))
+         _ (when env (.putAll (.environment builder) env))
+         process (.start builder)
          out (atom "")
          err (atom "")
          stream-error (atom nil)

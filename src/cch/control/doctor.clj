@@ -2,6 +2,7 @@
   "Sanitized, actionable diagnostics for native control-plane prerequisites."
   (:require [babashka.fs :as fs]
             [cch.control.core :as control]
+            [cch.doctor :as doctor]
             [cch.control.remote :as remote]
             [cch.control.runner-health :as runner-health]
             [cch.subprocess :as subprocess]
@@ -58,7 +59,8 @@
                    :error-type (:type error)
                    :action (case agent
                              "codex" "Run `cch control install`, then verify the shared Codex app-server socket."
-                             "claude" "Update Claude Code and rerun `cch control install` to register native inboxes.")))))
+                             "claude" "Update Claude Code and rerun `cch control install` to register native inboxes."
+                             "agy" "Run `cch control install` and start an interactive AGY session.")))))
 
 (defn- exchange-report
   "Classify the runner's own persisted health. Only typed fields leave here;
@@ -104,13 +106,14 @@
                                 {:prefix "cch-codex-schema-check-"})
             :delete-tree fs/delete-tree
             :list-local-sessions control/list-local-sessions
+            :agy-config doctor/detect-agy
             :pairing-config remote/config
             :runner-status runner-service/status
             :runner-health #(runner-health/classify (runner-health/read-status)
                                                     (java.time.Instant/now))
             :broker-sessions remote/sessions}))
   ([{:keys [run-command create-temp-dir delete-tree list-local-sessions
-            pairing-config runner-status runner-health broker-sessions]}]
+            pairing-config runner-status runner-health broker-sessions agy-config]}]
    (let [{:keys [sessions errors]} (list-local-sessions)
          pairing (try
                    (if (pairing-config)
@@ -129,6 +132,10 @@
                                   {:run-command run-command
                                    :create-temp-dir create-temp-dir
                                    :delete-tree delete-tree}))
+         agy (cond-> (provider-report "agy" (command-version run-command "agy") sessions errors)
+               agy-config (assoc :configuration
+                                  (select-keys (:extra (agy-config))
+                                               [:hooks-complete? :registration-permission? :registration-command? :mcp-transport :agentapi?])))
          config (when (= :configured (:status pairing)) (pairing-config))
          supervision (cond-> (runner-status)
                        (and config runner-health)
@@ -148,4 +155,4 @@
       :pairing pairing
       :runner supervision
       :broker (or broker {:status :not-checked})
-      :providers {:claude claude :codex codex}})))
+      :providers {:claude claude :codex codex :agy agy}})))

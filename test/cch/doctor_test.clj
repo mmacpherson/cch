@@ -37,7 +37,7 @@
   (is (not (doctor/codex-block-installed? nil))))
 
 (deftest agy-hooks-installed?-detects-key
-  (is (doctor/agy-hooks-installed? {agy/hook-key {"PreToolUse" []}}))
+  (is (doctor/agy-hooks-installed? (agy/dispatcher-hooks)))
   (is (not (doctor/agy-hooks-installed? {"user-hook" {}})))
   (is (not (doctor/agy-hooks-installed? nil))))
 

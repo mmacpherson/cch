@@ -374,3 +374,9 @@
           (jdbc/execute! admin [(str "DROP SCHEMA IF EXISTS \"" schema
                                     "\" CASCADE")])
           (.close ^java.io.Closeable admin))))))
+
+(deftest agy-route-constraint-migration-is-explicit-and-schema-scoped
+  (let [ddl (postgres/migration-12-statements "cch_control")]
+    (is (= 2 (count ddl)))
+    (is (every? #(str/includes? % "\"cch_control\".\"sessions\"") ddl))
+    (is (str/includes? (second ddl) "'agy'"))))

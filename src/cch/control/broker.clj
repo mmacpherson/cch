@@ -106,6 +106,7 @@
   (cond
     (str/starts-with? route-id "claude:") "claude"
     (str/starts-with? route-id "codex:") "codex"
+    (str/starts-with? route-id "agy:") "agy"
     :else nil))
 
 (defn- sanitized-native-url [agent value]

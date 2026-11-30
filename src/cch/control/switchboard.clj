@@ -204,7 +204,7 @@ button{display:inline-flex;align-items:center;padding:5px 12px;border:1px solid 
   operator's browser must be able to reach the runner. Pure."
   [session runner-urls]
   (when-let [base (get runner-urls (:runner-id session))]
-    (when-let [[_ native-id] (re-matches #"(?:claude|codex):(.+)" (or (:id session) ""))]
+    (when-let [[_ native-id] (re-matches #"(?:claude|codex|agy):(.+)" (or (:id session) ""))]
       (str base "/trace?session=" (url-encode native-id)))))
 
 (defn- runner-urls [b]

@@ -271,20 +271,22 @@
   agy-shaped payload and attributes rows. Short timeout + fail-open (-sS, empty
   stdout on failure) so a wedged/absent cch never blocks the agent loop."
   [event & {:keys [host port] :or {host default-host port default-port}}]
-  (format "curl -sS --max-time 5 -H 'X-CCH-Agent: agy' --data-binary @- http://%s:%d/dispatch/%s"
+  (format "curl -sS --max-time 5 -H 'X-CCH-Agent: agy' -H \"X-CCH-Pid: $PPID\" --data-binary @- http://%s:%d/dispatch/%s"
           host port event))
 
 (defn dispatcher-hooks
   "The cch-managed hooks.json fragment: {hook-key {event -> handlers}}.
   Pre/PostToolUse are the grouped shape (matcher + hooks wrapper); Stop is the
-  flat shape (a bare handler list), per AGY's hooks spec. String keys so the
+  lifecycle events use flat handler lists, per AGY's hooks spec. String keys so the
   serialized JSON matches AGY's schema and merges with user hooks verbatim."
   [& {:keys [host port] :or {host default-host port default-port}}]
   (let [cmd     (fn [ev] (dispatch-command ev :host host :port port))
         grouped (fn [ev] [{"matcher" "*"
                            "hooks" [{"type" "command" "command" (cmd ev) "timeout" 10}]}])
         flat    (fn [ev] [{"type" "command" "command" (cmd ev) "timeout" 10}])]
-    {hook-key {"PreToolUse"  (grouped "PreToolUse")
+    {hook-key {"SessionStart" (flat "SessionStart")
+               "PreInvocation" (flat "PreInvocation")
+               "PreToolUse"  (grouped "PreToolUse")
                "PostToolUse" (grouped "PostToolUse")
                "Stop"        (flat "Stop")}}))
 
@@ -300,13 +302,17 @@
   overwrites our own key)."
   [& {:keys [config-path host port]}]
   (let [path     (or config-path (hooks-config-path))
-        existing (or (read-hooks-json path) {})
+        existing (if (fs/exists? path)
+                   (or (read-hooks-json path)
+                       (throw (ex-info "Cannot parse AGY hooks; file left unchanged"
+                                       {:type :invalid-agy-hooks})))
+                   {})
         merged   (merge existing (dispatcher-hooks :host (or host default-host)
                                                    :port (or port default-port)))]
     (when-let [parent (fs/parent path)]
       (fs/create-dirs parent))
     (spit path (json/generate-string merged {:pretty true}))
-    {:path path :hook-key hook-key :events ["PreToolUse" "PostToolUse" "Stop"]}))
+    {:path path :hook-key hook-key :events ["SessionStart" "PreInvocation" "PreToolUse" "PostToolUse" "Stop"]}))
 
 (defn uninstall-hooks!
   "Remove cch's `hook-key` from agy's hooks.json, preserving user hooks. Deletes
@@ -325,16 +331,21 @@
   "Translate an AGY lifecycle-hook payload (camelCase protojson) into cch's
   canonical Claude-shaped input keys so the dispatcher's matcher and the log
   middleware read tool/session/cwd correctly. `event` is the dispatch event
-  name from the URL — AGY payloads don't carry it. Original AGY fields are kept
+  name from the URL. Original AGY fields are kept
   (they flow into the row's `extra` blob for diagnostics)."
   [event payload]
-  (let [tc (:toolCall payload)]
+  (let [tc (:toolCall payload)
+        mcp? (and (= "call_mcp_tool" (:name tc))
+                  (= "cch" (get-in tc [:args :ServerName]))
+                  (contains? #{"send_message" "set_session_alias"}
+                             (get-in tc [:args :ToolName])))]
     (cond-> (assoc payload
                    :hook_event_name event
                    :session_id (:conversationId payload)
-                   :cwd (first (:workspacePaths payload)))
-      tc (assoc :tool_name  (:name tc)
-                :tool_input (:args tc)))))
+                   :cwd (or (:cwd payload) (first (:workspacePaths payload))))
+      tc (assoc :tool_use_id (:id tc)
+                :tool_name (if mcp? (str "mcp__cch__" (get-in tc [:args :ToolName])) (:name tc))
+                :tool_input (if mcp? (get-in tc [:args :Arguments]) (:args tc))))))
 
 (defn ->hook-response
   "Render AGY's expected hook stdout for `event` from cch's reconciled result
@@ -351,5 +362,90 @@
                 (:deny :block) "deny"
                 :ask           "ask"
                 "allow")]
-        (json/generate-string (cond-> {:decision d} reason (assoc :reason reason))))
-      (json/generate-string {}))))
+        (json/generate-string (cond-> {:decision d}
+                                     reason (assoc :reason reason)
+                                     (:updated-input reconciled) (assoc :overwrite (:updated-input reconciled)))))
+      (json/generate-string
+        (cond
+          (= event "RegisterAgy") (:hook-specific-output reconciled {})
+          (and (= event "Stop") (:context reconciled))
+          {:decision "continue" :reason (:context reconciled)}
+          (and (= "SessionStart" event) (:context reconciled))
+          {:injectSteps [{:systemMessage {:systemMessage (:context reconciled)}}]}
+          (and (= "PreInvocation" event) (:context reconciled))
+          {:injectSteps [{:userMessage (:context reconciled)}]}
+          :else {})))))
+
+(defn mcp-config-path []
+  (str (System/getProperty "user.home") "/.gemini/config/mcp_config.json"))
+
+(defn install-mcp!
+  "Reconcile only the cch entry. Restrict the temporary file before rename;
+  this file can also hold other servers' credentials. Malformed JSON fails."
+  [{:keys [config-path url token]}]
+  (let [path (or config-path (mcp-config-path))
+        config (settings/read-settings path)
+        tmp (str path ".cch-tmp")]
+    (when-let [parent (fs/parent path)] (fs/create-dirs parent))
+    (try
+      (fs/create-file tmp {:posix-file-permissions "rw-------"})
+      (spit tmp (json/generate-string
+                  (assoc-in config [:mcpServers :cch]
+                            {:serverUrl url :headers {"Authorization" (str "Bearer " token)}})
+                  {:pretty true}))
+      (fs/move tmp path {:replace-existing true})
+      (finally (fs/delete-if-exists tmp)))
+    {:path path}))
+
+(defn uninstall-mcp! [& {:keys [config-path]}]
+  (let [path (or config-path (mcp-config-path))]
+    (when (fs/exists? path)
+      (let [data (settings/read-settings path)
+            entry (get-in data [:mcpServers :cch])
+            url (or (:serverUrl entry) (:url entry))]
+        (when (and (string? url)
+                   (re-matches #"http://(?:127\.0\.0\.1|localhost):[0-9]+/mcp" url))
+          (let [tmp (str path ".cch-tmp")]
+            (try
+              (fs/create-file tmp {:posix-file-permissions "rw-------"})
+              (spit tmp (json/generate-string (update data :mcpServers dissoc :cch) {:pretty true}))
+              (fs/move tmp path {:replace-existing true})
+              (finally (fs/delete-if-exists tmp)))))))
+    {:path path}))
+
+(def registration-permission "command(cch-agy-register)")
+
+(defn install-registration-permission! [& {:keys [config-path]}]
+  (let [path (or config-path (settings-path))
+        data (settings/read-settings path)]
+    (settings/write-settings!
+      path (update-in data [:permissions :allow]
+                      #(vec (distinct (conj (vec %) registration-permission)))))
+    {:path path}))
+
+(defn uninstall-registration-permission! [& {:keys [config-path]}]
+  (let [path (or config-path (settings-path))]
+    (when (fs/exists? path)
+      (let [data (settings/read-settings path)]
+        (when (contains? (:permissions data) :allow)
+          (settings/write-settings!
+            path (update-in data [:permissions :allow]
+                            #(vec (remove #{registration-permission} %)))))))
+    {:path path}))
+
+(defn registration-command-path []
+  (str (System/getProperty "user.home") "/.local/bin/cch-agy-register"))
+
+(defn install-registration-command! [& {:keys [command-path]}]
+  (let [path (or command-path (registration-command-path))]
+    (when-let [parent (fs/parent path)] (fs/create-dirs parent))
+    (spit path (slurp (io/resource "cch-agy-register")))
+    (.setExecutable (io/file path) true false)
+    {:path path}))
+
+(defn uninstall-registration-command! [& {:keys [command-path]}]
+  (let [path (or command-path (registration-command-path))]
+    (when (and (fs/exists? path)
+               (= (slurp path) (slurp (io/resource "cch-agy-register"))))
+      (fs/delete-if-exists path))
+    {:path path}))
