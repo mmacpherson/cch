@@ -171,6 +171,12 @@ Unchanged reports can establish zero; insufficient recent reports produce no
 rate. Weekly meters advance in coarse ticks, so a measured zero does not prove
 that no requests ran.
 
+Claude Code and AGY also share one status-line renderer: model, context,
+weekly burn, then separate `5h` and `7d` fields showing percentage **used**,
+forecast percentage at reset and time until reset. Current usage comes from
+the live provider payload; estimates come from `/forecast?agent=...`. If the
+server is unavailable, current usage and reset times remain visible.
+
 The summary includes its as-of time, most recent report time, observation age,
 actual burn interval and local/fleet scope. Local views share a cached window
 bundle; the hosted view uses fleet observations. Different scope or refresh

@@ -239,7 +239,9 @@
      :present? (fs/exists? (str (home) "/.gemini"))
      :installed? (and hooks? registration? (= :ok (:status handoff)) (fs/executable? (agy/registration-command-path)) (contains? #{:http :stdio} transport))
      :config path
-     :extra {:status-line? (fs/exists? (agy/script-path))
+     :extra {:status-line? (and (fs/exists? (agy/script-path))
+                                       (fs/exists? (str (fs/path (fs/parent (agy/script-path))
+                                                               "statusline-render.sh"))))
              :hooks-complete? hooks? :registration-permission? registration?
              :registration-directory handoff
              :registration-command? (fs/executable? (agy/registration-command-path))

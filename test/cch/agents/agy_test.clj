@@ -101,7 +101,8 @@
                (:statusLine installed)))
         (is (= "Gemini 3.1 Pro (High)" (:model installed)))
         (is (fs/executable? adapter-path))
-        (is (re-find #"X-CCH-Agent: agy" (slurp adapter-path))))
+        (is (re-find #"X-CCH-Agent: agy" (slurp adapter-path)))
+        (is (fs/exists? (str dir "/statusline-render.sh"))))
       (testing "a second install is idempotent and retains the original backup"
         (agy/install! :config-path config-path
                       :adapter-path adapter-path

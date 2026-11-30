@@ -218,6 +218,8 @@
     (when-let [parent (fs/parent adapter-path)]
       (fs/create-dirs parent))
     (spit adapter-path (adapter-script))
+    (spit (str (fs/path (fs/parent adapter-path) "statusline-render.sh"))
+          (slurp (io/resource "statusline-render.sh")))
     (.setExecutable (io/file adapter-path) true false)
     (settings/write-settings!
       config-path

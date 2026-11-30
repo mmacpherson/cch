@@ -553,6 +553,10 @@
           body (json/parse-string (:body resp) true)]
       (is (= 200 (:status resp)))
       (is (contains? body :seven_day))))
+  (testing "AGY forecasts use the same endpoint"
+    (let [resp (http/get (url "/forecast?agent=agy") {:throw-exceptions? false})]
+      (is (= 200 (:status resp)))
+      (is (contains? (json/parse-string (:body resp) true) :seven_day))))
   (testing "an unknown agent is rejected"
     (is (= 400 (:status (http/get (url "/forecast?agent=bogus") {:throw-exceptions? false}))))))
 

@@ -1049,16 +1049,16 @@
        :body    (json/generate-string {:error "Usage data unavailable"})})))
 
 (defn- handle-forecast
-  "GET /forecast[?agent=claude-code|codex] — current pct, projected demand at
+  "GET /forecast[?agent=claude-code|codex|agy] — current pct, projected demand at
   reset (median, 90% band, P(cap)), and time-to-reset for the 5h and 7d
   windows. The Claude statusLine and the tmux Codex glyph consume this."
   [req]
   (try
     (let [agent (:agent (parse-query (:query-string req)))]
-      (if (and agent (not (#{"claude-code" "codex"} agent)))
+      (if (and agent (not (#{"claude-code" "codex" "agy"} agent)))
         {:status 400
          :headers {"Content-Type" "application/json"}
-         :body (json/generate-string {:error "agent must be claude-code or codex"})}
+         :body (json/generate-string {:error "agent must be claude-code, codex or agy"})}
         {:status  200
          :headers {"Content-Type" "application/json"}
          :body    (json/generate-string (if (and agent (not= agent "claude-code"))
