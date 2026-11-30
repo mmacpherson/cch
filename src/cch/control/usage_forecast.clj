@@ -12,15 +12,13 @@
   (:require [cch.control.usage-read-model :as read-model]
             [cch.forecast :as forecast]
             [cch.projections :as projections]
+            [cch.usage-summary :as summary]
             [cch.usage-model :as model])
   (:import (java.time ZoneId)))
 
 (def ^:private window-keywords
   {"five_hour" :five-hour
    "seven_day" :seven-day})
-
-(defn- round-one [value]
-  (Double/parseDouble (format "%.1f" (double value))))
 
 (def ^:private min-model-windows
   "Completed windows needed before the model replaces the rate projection."
@@ -55,60 +53,41 @@
         {:keys [span-seconds]}
         (get read-model/window-settings window)
         now (quot generated-at 1000)
-        raw-reset (:resets-at input)
-        resets-at (if (<= raw-reset now)
-                    (+ raw-reset span-seconds)
-                    raw-reset)
-        samples (if (= raw-reset resets-at) (:samples input) [])
+        resets-at (:resets-at input)
+        samples (:samples input)
         observed (mapv (fn [{:keys [observed-at used-percentage]}]
                          {:ts (quot observed-at 1000)
                           :pct (double used-percentage)})
                        samples)
-        last-pct (:pct (last observed))
         finals (:historical-finals input)
         {:keys [prior-mu prior-sigma]}
         (forecast/prior-params window-key finals)]
-    (when last-pct
-      (let [window-info {:now now
-                         :resets-at resets-at
-                         :window-start (- resets-at span-seconds)
-                         :last-pct last-pct
-                         :prior-mu prior-mu
-                         :prior-sigma prior-sigma
-                         :historical-finals finals}
-            projection (or (when (seq (:hourly input))
-                             (model-projection agent window-key (:hourly input)
-                                               (or fleet (delay {})) now resets-at span-seconds last-pct))
-                           (projections/rate-bayes-projection observed window-info))
-            projected (or (:proj projection) last-pct)
-            band (:band projection)
-            rates (projections/rate-samples observed)
-            recent-rate (when (>= (count rates) 2)
-                          (let [recent (take-last 3 rates)]
-                            (/ (reduce + 0.0 (map :rate recent))
-                               (count recent))))
-            page-data {:agent nil
-                       :window-key window-key
-                       :span-secs span-seconds
-                       :observed observed
-                       :resets-at resets-at
-                       :window-start (- resets-at span-seconds)
-                       :now now
-                       :last-pct last-pct
-                       :samples (:sample-count input)
-                       :projection projection
-                       :rate-phr recent-rate}]
+    (when-let [page-data (summary/build
+                        {:agent nil :window-key window-key :span-secs span-seconds
+                         :now now :resets-at resets-at :observed observed
+                         :scope :fleet :samples (:sample-count input)
+                         :prior-mu prior-mu :prior-sigma prior-sigma
+                         :historical-finals finals
+                         :project (fn [obs info]
+                                    (or (when (seq (:hourly input))
+                                          (model-projection agent window-key (:hourly input)
+                                                            (or fleet (delay {})) now resets-at
+                                                            span-seconds (:last-pct info)))
+                                        (projections/rate-bayes-projection obs info)))})]
+      (let [compact (summary/statusline page-data)
+            projection (:projection page-data)
+            projected (:projected_pct compact)
+            band (:band compact)]
         (cond->
-          {:current-pct (Math/round last-pct)
-           :projected-pct (round-one projected)
+          {:current-pct (:current_pct compact)
+           :projected-pct projected
            :resets-at resets-at
-           :seconds-left (max 0 (- resets-at now))
+           :seconds-left (:secs_left compact)
            :sample-count (:sample-count input)
            :prior {:mu prior-mu :sigma prior-sigma}
            :page-data page-data}
           band
-          (assoc :band {:lo (Math/round (double (:lo band)))
-                        :hi (Math/round (double (:hi band)))})
+          (assoc :band band)
           (:p-cap projection)
           (assoc :p-cap (:p-cap projection)))))))
 

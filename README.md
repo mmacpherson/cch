@@ -160,6 +160,24 @@ primitives while your secrets and host identities stay out of it.
 Both paths read the same env file, so an environment-specific wrapper only has
 to supply that file and choose a path.
 
+## Usage summaries
+
+The local status-line API, native usage popup and local/hosted web pages use
+`cch.usage-summary` for their quota-window summaries. Burn rate means the
+selected quota's percentage-point change per hour between the first and last
+reports available in the preceding 20 minutes, with at least one minute of
+coverage. It never converts five-hour consumption into weekly consumption.
+Unchanged reports can establish zero; insufficient recent reports produce no
+rate. Weekly meters advance in coarse ticks, so a measured zero does not prove
+that no requests ran.
+
+The summary includes its as-of time, most recent report time, observation age,
+actual burn interval and local/fleet scope. Local views share a cached window
+bundle; the hosted view uses fleet observations. Different scope or refresh
+times can therefore still produce different values. Expired windows remain
+unavailable until a current-window observation arrives, rather than inventing
+zero usage after a reset. Forecast model selection is unchanged.
+
 ## Hooks and observations
 
 Hooks are local policy and observation functions. They run inside the long-lived

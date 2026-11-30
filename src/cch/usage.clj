@@ -394,6 +394,11 @@
                :resets_at resets-at
                :now now
                :last_pct last-pct
+               :scope (:scope data)
+               :observed_at (:observed-at data)
+               :age_secs (:age-secs data)
+               :burn_lookback_secs (:burn-lookback-secs data)
+               :rate_interval_secs (:rate-interval-secs data)
                :rate_phr rate-phr
                :observed (mapv #(select-keys % [:ts :pct]) observed)
                :projection (when projection
@@ -486,7 +491,8 @@
       [:div.stat-label "resets in"]
       [:div.stat-value (or (duration-label seconds-left) "—")]]
      [:div.stat-tile
-      [:div.stat-label "burn rate"]
+      [:div.stat-label {:title "Observed percentage points per hour in the last 20 minutes, using only the selected quota window."}
+       "burn rate"]
       [:div.stat-value (if (number? rate-phr)
                          (format "%.1f%%/h" (double rate-phr)) "—")]]
      [:div.stat-tile {:class (when (and p-cap (>= p-cap 0.25)) "warn")}
@@ -500,6 +506,11 @@
   [:div
    (filter-strip base window agent)
    (stat-tiles data)
+   (when (:scope data)
+     [:p {:style "opacity:.65;font-size:.85em"}
+      (str (if (= :fleet (:scope data)) "Fleet" "Local")
+           " observations · last report " (duration-label (:age-secs data))
+           " ago · burn: selected quota, 20m lookback")])
    (page-body data)])
 
 (defn build-data

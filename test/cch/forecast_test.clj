@@ -5,6 +5,9 @@
                                    start-bg-refresh! stop-bg-refresh!
                                    statusline-stats cached-fit]]
             [cch.log :as log]
+            [cch.usage-summary :as summary]
+            [cch.usage-ledger :as ledger]
+            [cch.usage :as usage]
             [cch.projections]
             [cheshire.core :as json]
             [clojure.test :refer [deftest testing is]]
@@ -200,7 +203,7 @@
               ;; Each source reads the clock, so secs_left can differ by a
               ;; second when the two computations straddle a tick (the
               ;; production parity check tolerates 2s for the same reason).
-              without-clock (fn [f] (into {} (map (fn [[k v]] [k (dissoc v :secs_left)]) f)))]
+              without-clock (fn [f] (into {} (map (fn [[k v]] [k (dissoc v :secs_left :computed_at :age_secs)]) f)))]
           (is (= (without-clock legacy) (without-clock normalized)))
           (doseq [k [:five_hour :seven_day]]
             (is (<= (Math/abs (- (get-in legacy [k :secs_left])
@@ -322,10 +325,12 @@
   ;; Reproduce z3w. Build-current-window's projection bundle must carry the
   ;; same prior-mu/prior-sigma that compute-window-stats would pass — so the
   ;; /usage chart and the /forecast statusline agree.
-  (let [captured (atom [])]
+  (let [captured (atom [])
+        now (.getEpochSecond (java.time.Instant/now))
+        reset (+ now 3600)]
     (with-redefs [cch.forecast/learned-prior          (fn [_ _] nil)
-                  cch.forecast/latest-resets-at       (fn [_ _] 1000000000)
-                  cch.forecast/filtered-samples       (fn [_ _ _] [])
+                  cch.forecast/latest-resets-at       (fn [_ _] reset)
+                  cch.forecast/filtered-samples       (fn [_ _ _] [{:ts now :pct 10.0 :resets-at reset}])
                   cch.forecast/raw-sample-count       (fn [_ _ _] 0)
                   cch.forecast/historical-final-pcts  (fn [_ _] nil)
                   cch.projections/rate-bayes-projection
@@ -363,3 +368,22 @@
             (recur (inc i))))
         (is (= 2 (:gen (get @cache :k))) "the background refit replaced it")
         (is (= [nil 1] @calls) "exactly one background refit, warm-started")))))
+
+(deftest statusline-and-local-web-use-the-same-window-summary
+  (let [data (summary/build
+               {:agent "claude-code" :window-key :seven-day
+                :span-secs 604800 :resets-at 20000 :now 10000 :scope :local
+                :observed [{:ts 8800 :pct 65.0} {:ts 10000 :pct 67.0}]
+                :project (fn [_ _] {:proj 92.0 :p-cap 0.3})})]
+    (with-redefs [cch.forecast/current-window (fn [_ _] data)
+                  ledger/due? (constantly false)]
+      (let [compact (#'cch.forecast/compute-window-stats "claude-code" :seven-day)
+            web (usage/json-view (usage/build-data "claude-code" :seven-day)
+                                 "claude-code" :seven-day)]
+        (is (= 6.0 (:local_rate_phr compact) (:rate_phr web)))
+        (is (= (:projected_pct compact) (get-in web [:projection :proj])))
+        (is (= (:current_pct compact) (long (:last_pct web))))
+        (is (= (:computed_at compact) (:now web)))
+        (is (= (:observed_at compact) (:observed_at web)))
+        (is (= (:scope compact) (:scope web)))
+        (is (= (:age_secs compact) (:age_secs web)))))))

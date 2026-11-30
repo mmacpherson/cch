@@ -18,6 +18,7 @@
             [cch.settings :as settings]
             [cch.usage-ledger :as ledger]
             [cch.usage-model :as model]
+            [cch.usage-summary :as summary]
             [clojure.string :as str])
   (:import (java.time Instant ZoneId)))
 
@@ -34,12 +35,6 @@
 (def ^:private span-secs
   {:seven-day (* 7 86400)
    :five-hour (* 5 3600)})
-
-;; Empirical Δ7d/Δ5h co-movement ratio (490k sample pairs). The 5h window
-;; ticks ~7.5x more often (proportional to its smaller token budget), so we
-;; weight it 7.5x more heavily in the fused estimate.
-(def ^:private scale-5h->7d 0.133)
-(def ^:private weight-5h    7.5)
 
 (def ^:const default-agent "claude-code")
 
@@ -448,50 +443,26 @@
                           (span-secs window-key) last-pct (fleet-profile now))))))
 
 (defn- build-current-window
-  "Rich data bundle for the /usage page, for either :seven-day or :five-hour,
-   scoped to `agent`. Returns nil when no rate-limit data exists for the
-   window."
+  "Load local observations, then use the same summary as the hosted broker."
   [agent window-key]
-  (when-let [raw-resets-at (latest-resets-at agent window-key)]
-    (let [now          (-> (Instant/now) .getEpochSecond)
-          span         (span-secs window-key)
-          ;; After a reset the DB still has the old resets_at until the CLI
-          ;; posts a fresh snapshot. Shift to the new window.
-          resets-at    (if (<= raw-resets-at now)
-                         (+ raw-resets-at span)
-                         raw-resets-at)
-          window-start (- resets-at span)
-          raw-samples  (filtered-samples agent (epoch->iso window-start) window-key)
-          ;; Stale sessions cache old rate-limit state and keep reporting
-          ;; the expired resets_at with high pct values for hours after a
-          ;; reset. Only keep samples tagged with the current resets_at.
-          in-window    (filterv #(= (:resets-at %) resets-at) raw-samples)
-          last-pct     (or (:pct (last in-window)) 0.0)
-          hist-finals  (historical-final-pcts agent window-key)
-          {:keys [prior-mu prior-sigma]} (window-priors agent window-key)
-          window-info  {:now now :resets-at resets-at
-                        :window-start window-start :last-pct last-pct
-                        :prior-mu prior-mu :prior-sigma prior-sigma
-                        :historical-finals hist-finals}
-          obs-pairs    (mapv #(select-keys % [:ts :pct]) in-window)
-          projection   (or (model-projection agent window-key now resets-at last-pct)
-                           (proj/rate-bayes-projection obs-pairs window-info))
-          rs           (proj/rate-samples obs-pairs)
-          recent-rate  (when (>= (count rs) 2)
-                         (let [recent (take-last 3 rs)]
-                           (/ (reduce + 0.0 (map :rate recent))
-                              (count recent))))]
-      {:agent           agent
-       :window-key      window-key
-       :span-secs       span
-       :observed        obs-pairs
-       :resets-at       resets-at
-       :window-start    window-start
-       :now             now
-       :last-pct        last-pct
-       :samples         (or (raw-sample-count agent (epoch->iso window-start) window-key) 0)
-       :projection      projection
-       :rate-phr        recent-rate})))
+  (when-let [resets-at (latest-resets-at agent window-key)]
+    (let [now (.getEpochSecond (Instant/now))
+          span (span-secs window-key)
+          since (epoch->iso (- resets-at span))
+          observed (->> (filtered-samples agent since window-key)
+                        (filter #(= (:resets-at %) resets-at))
+                        (mapv #(select-keys % [:ts :pct])))
+          {:keys [prior-mu prior-sigma]} (window-priors agent window-key)]
+      (summary/build
+        {:agent agent :window-key window-key :span-secs span
+         :resets-at resets-at :now now :observed observed
+         :scope :local
+         :samples (or (raw-sample-count agent since window-key) 0)
+         :prior-mu prior-mu :prior-sigma prior-sigma
+         :historical-finals (historical-final-pcts agent window-key)
+         :project (fn [obs info]
+                    (or (model-projection agent window-key now resets-at (:last-pct info))
+                        (proj/rate-bayes-projection obs info)))}))))
 
 ;; Cache current-window per [agent window-key] for 30s — data arrives at
 ;; most once per minute via the statusLine hook (or per turn for codex),
@@ -505,7 +476,7 @@
   ([] (current-window default-agent :seven-day))
   ([window-key] (current-window default-agent window-key))
   ([agent window-key]
-   (let [k                  [*usage-source* agent window-key]
+   (let [k                  [(db/db-path) *usage-source* agent window-key]
          {:keys [ts data]}  (get @window-cache k {:ts 0 :data nil})
          now                (-> (Instant/now) .getEpochSecond)]
      (if (< (- now ts) 30)
@@ -513,67 +484,6 @@
        (let [fresh (build-current-window agent window-key)]
          (swap! window-cache assoc k {:ts now :data fresh})
          fresh)))))
-
-;; pct is integer-quantized (1% resolution). At ~0.6%/hr aggregate, a 10-min
-;; window almost never captures a tick. 20 min gives enough span to see
-;; movement at normal rates while staying reactive to bursts. Compare newest
-;; vs oldest raw sample across all concurrent sessions.
-(def ^:private burn-lookback-secs 1200)
-
-(defn- recent-burn-rate-phr
-  "Observed burn rate in %/hr over the past ~20 min of raw samples,
-   scoped to `agent`. Compares newest vs oldest pct within the window
-   across all concurrent sessions. Returns 0.0 when idle, nil when fewer
-   than 2 samples."
-  [agent wpath resets-at now]
-  (let [cutoff-iso (epoch->iso (- now burn-lookback-secs))
-        sql        (if (normalized-source?)
-                     (format
-                       (str "SELECT CAST(observed_at / 1000 AS INTEGER) AS ts,"
-                            " used_percentage AS pct FROM usage_observations"
-                            " WHERE observed_at >= CAST(strftime('%%s','%s') AS INTEGER) * 1000"
-                            " AND window_key='%s' AND resets_at=%d %s"
-                            " ORDER BY observed_at ASC")
-                       cutoff-iso wpath resets-at (agent-clause agent))
-                     (format
-                       (str "SELECT CAST(strftime('%%s', timestamp) AS INTEGER) AS ts,"
-                            "  json_extract(payload, '$.rate_limits.%s.used_percentage') AS pct"
-                            " FROM context_snapshots"
-                            " WHERE timestamp >= '%s'"
-                            "   AND json_extract(payload, '$.rate_limits.%s.resets_at') = %d"
-                            "   AND json_extract(payload, '$.rate_limits.%s.used_percentage') IS NOT NULL"
-                            "   AND session_id NOT LIKE 'test%%'"
-                            "   %s"
-                            " ORDER BY ts ASC")
-                       wpath cutoff-iso wpath resets-at wpath (agent-clause agent)))
-        rows       (db/query sql)]
-    (when (>= (count rows) 2)
-      (let [oldest    (first rows)
-            newest    (last rows)
-            elapsed-s (- (:ts newest) (:ts oldest))]
-        (when (>= elapsed-s 60)
-          (/ (- (:pct newest) (:pct oldest))
-             (/ elapsed-s 3600.0)))))))
-
-;; --- Empirical Bayes: learned prior from completed windows ---
-
-;; Exponential decay applied across completed weeks — most-recent week has
-;; weight 1, each older week is multiplied by this factor.
-(defn- fused-burn-rate-7d
-  "Inverse-variance weighted fusion of 7d-direct and 5h-scaled burn rates,
-   both in 7d-percent/hr, scoped to `agent`. 5h weight = 7.5
-   (proportional to its tick frequency)."
-  [agent resets-at-7d now]
-  (let [r7d  (some-> (recent-burn-rate-phr agent "seven_day" resets-at-7d now) (max 0.0))
-        r5at (latest-resets-at agent :five-hour)
-        r5h  (when r5at
-               (some-> (recent-burn-rate-phr agent "five_hour" r5at now)
-                       (* scale-5h->7d)
-                       (max 0.0)))]
-    (cond
-      (and r7d r5h) (/ (+ r7d (* weight-5h r5h)) (+ 1.0 weight-5h))
-      r5h           r5h
-      r7d           r7d)))
 
 (defonce ^:private challenger-cache (atom {}))
 
@@ -624,7 +534,7 @@
   "Record the ledger models' forecasts for one agent/window (hourly, see
   cch.usage-ledger). Failures are logged, never raised: the ledger must not
   break the statusline."
-  [agent window-key now resets-at last-pct model-proj rate-proj]
+  [agent window-key now resets-at last-pct _model-proj rate-proj]
   (try
     (let [base {:agent agent :window-key window-key :resets-at resets-at
                 :now now :current-pct last-pct}]
@@ -639,47 +549,19 @@
         (println "cch.forecast: ledger record failed:" (.getMessage t))))))
 
 (defn- compute-window-stats
-  "Assemble observations for `window-key` scoped to `agent`, run `proj-fn`
-   to get the forward projection, and return the statusLine stats map.
-   `proj-fn` must satisfy `[observed window-info] → {:proj ...} | nil`."
-  [agent window-key proj-fn]
-  (when-let [raw-resets-at (latest-resets-at agent window-key)]
-    (let [now          (-> (Instant/now) .getEpochSecond)
-          span         (span-secs window-key)
-          resets-at    (if (<= raw-resets-at now)
-                         (+ raw-resets-at span)
-                         raw-resets-at)
-          {:keys [prior-mu prior-sigma]} (window-priors agent window-key)
-          wpath        (window-sql-path window-key)
-          window-start (- resets-at span)
-          raw-samples  (filtered-samples agent (epoch->iso window-start) window-key)
-          in-window    (filterv #(= (:resets-at %) resets-at) raw-samples)
-          last-pct     (:pct (last in-window))
-          hist-finals  (historical-final-pcts agent window-key)
-          window-info  {:now now :resets-at resets-at
-                        :window-start window-start :last-pct last-pct
-                        :prior-mu prior-mu :prior-sigma prior-sigma
-                        :historical-finals hist-finals}
-          obs-pairs    (mapv #(select-keys % [:ts :pct]) in-window)
-          proj-result  (when last-pct
-                         (or (model-projection agent window-key now resets-at last-pct)
-                             (proj-fn obs-pairs window-info)))
-          local-rate   (if (= window-key :seven-day)
-                         (fused-burn-rate-7d agent resets-at now)
-                         (recent-burn-rate-phr agent wpath resets-at now))]
-      (when (and last-pct (normalized-source?) (ledger/due? [agent window-key] now))
-        (record-ledger! agent window-key now resets-at last-pct proj-result
-                        (proj/rate-bayes-projection obs-pairs window-info)))
-      (when last-pct
-        (let [raw-proj (or (:proj proj-result) last-pct)
-              band     (:band proj-result)]
-          (cond-> {:current_pct   (Math/round last-pct)
-                   :projected_pct (Double/parseDouble (format "%.1f" raw-proj))
-                   :secs_left     (max 0 (- resets-at now))}
-            (some? local-rate) (assoc :local_rate_phr (Double/parseDouble (format "%.1f" local-rate)))
-            (:p-cap proj-result) (assoc :p_cap (Double/parseDouble (format "%.3f" (:p-cap proj-result))))
-            band (assoc :band {:lo (Math/round (double (:lo band)))
-                               :hi (Math/round (double (:hi band)))})))))))
+  "Format the shared window bundle; retain prospective ledger recording."
+  [agent window-key]
+  (when-let [{:keys [now resets-at last-pct projection observed] :as data}
+             (current-window agent window-key)]
+    (when (and (normalized-source?) (ledger/due? [agent window-key] now))
+      (let [{:keys [prior-mu prior-sigma]} (window-priors agent window-key)
+            info {:now now :resets-at resets-at :last-pct last-pct
+                  :window-start (:window-start data)
+                  :prior-mu prior-mu :prior-sigma prior-sigma
+                  :historical-finals (historical-final-pcts agent window-key)}]
+        (record-ledger! agent window-key now resets-at last-pct projection
+                        (proj/rate-bayes-projection observed info))))
+    (summary/statusline data)))
 
 (def ^:private forecast-cache (atom nil))
 (def ^:private ledger-hours
@@ -703,10 +585,8 @@
 (defn- source-forecast
   [source]
   (binding [*usage-source* source]
-    {:five_hour (compute-window-stats default-agent :five-hour
-                                      proj/rate-bayes-projection)
-     :seven_day (compute-window-stats default-agent :seven-day
-                                      proj/rate-bayes-projection)}))
+    {:five_hour (compute-window-stats default-agent :five-hour)
+     :seven_day (compute-window-stats default-agent :seven-day)}))
 
 (defn- source-window-diagnostics
   [source window-key]
@@ -796,7 +676,7 @@
               window-key [:seven-day :five-hour]
               :when (not= (quot computed-at 3600) (get @ledger-hours [agent window-key]))]
         (swap! ledger-hours assoc [agent window-key] (quot computed-at 3600))
-        (try (compute-window-stats agent window-key proj/rate-bayes-projection)
+        (try (compute-window-stats agent window-key)
              (catch Throwable _ nil))))))
 
 (defn- safe-refresh! []
@@ -892,8 +772,8 @@
     (if (< (- now ts) 30)
       data
       (let [fresh (binding [*usage-source* :normalized]
-                    {:five_hour (compute-window-stats agent :five-hour proj/rate-bayes-projection)
-                     :seven_day (compute-window-stats agent :seven-day proj/rate-bayes-projection)
+                    {:five_hour (compute-window-stats agent :five-hour)
+                     :seven_day (compute-window-stats agent :seven-day)
                      :computed_at now})]
         (swap! agent-forecast-cache assoc agent {:ts now :data fresh})
         fresh))))

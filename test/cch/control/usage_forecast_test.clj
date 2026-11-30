@@ -2,6 +2,7 @@
   (:require [cch.control.usage-forecast :as usage-forecast]
             [cch.forecast :as forecast]
             [cch.projections :as projections]
+            [cch.usage-summary :as summary]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
 
@@ -85,3 +86,25 @@
     (is (seq (:path projection)) "the fan chart gets a path")
     (is (<= 10.0 (:projected-pct projected)))
     (is (number? (:p-cap projected)))))
+
+(deftest hosted-and-local-summary-definitions-agree
+  (let [now 2000000000
+        reset (+ now 3600)
+        observed [{:ts (- now 1200) :pct 65.0} {:ts now :pct 67.0}]
+        project (fn [_ _] {:proj 92.0 :p-cap 0.3})]
+    (with-redefs [projections/rate-bayes-projection project]
+      (let [hosted (usage-forecast/project-window
+                     (* now 1000) "claude-code" "seven_day"
+                     {:resets-at reset :sample-count 2 :historical-finals []
+                      :samples (mapv (fn [{:keys [ts pct]}]
+                                       {:observed-at (* ts 1000) :used-percentage pct}) observed)})
+            local (summary/build
+                    {:now now :resets-at reset :span-secs 604800
+                     :window-key :seven-day :scope :local :observed observed
+                     :project project})
+            fleet (:page-data hosted)]
+        (doseq [field [:last-pct :rate-phr :rate-interval-secs :projection
+                      :observed-at :age-secs :now :resets-at :burn-lookback-secs]]
+          (is (= (get local field) (get fleet field)) (str field)))
+        (is (= :fleet (:scope fleet)))
+        (is (= 6.0 (:rate-phr fleet)))))))
