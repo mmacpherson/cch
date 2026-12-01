@@ -1299,7 +1299,15 @@
           {:status 200 :headers {"Content-Type" "application/json"}
            :body (json/generate-string
                    (agy-control/deliver! (json/parse-string (slurp (:body req)) true)))}
-          (catch Exception _ {:status 409 :body "AGY delivery failed"}))
+          (catch Exception e
+            ;; deliver! raises typed, credential-free reasons (inactive
+            ;; session, agentapi failure, full inbox); pass those through.
+            (let [{:keys [type]} (ex-data e)]
+              {:status 409 :headers {"Content-Type" "application/json"}
+               :body (json/generate-string
+                       (if type
+                         {:error (ex-message e) :type (name type)}
+                         {:error "AGY delivery failed" :type "agy-delivery-failed"}))})))
         {:status 401 :body "Unauthorized"})
 
       (and (= request-method :post) dispatch-event)

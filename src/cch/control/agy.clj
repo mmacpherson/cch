@@ -16,10 +16,16 @@
 (defonce delivery-lock (Object.))
 (def ^:const inbox-ttl-ms (* 30 60 1000))
 
+(defn executable-path
+  "Linux reports a binary replaced on disk (a package upgrade) as
+  \"<path> (deleted)\"; the running process is still the same program."
+  [command]
+  (str/replace command #" \(deleted\)$" ""))
+
 (defn process-info [pid]
   (when-let [p (when pid (.orElse (ProcessHandle/of (long pid)) nil))]
     (when (.isAlive p)
-      {:command (.orElse (.command (.info p)) "")
+      {:command (executable-path (.orElse (.command (.info p)) ""))
        :args (vec (.orElse (.arguments (.info p)) (make-array String 0)))})))
 
 (defn interactive-process? [pid]
@@ -129,6 +135,11 @@
                                             "content-type" "application/json"}
                                   :body (json/generate-string request)
                                   :timeout 15000})]
+    (when (= 409 (:status response))
+      (let [{:keys [error type]} (try (json/parse-string (:body response) true)
+                                      (catch Exception _ nil))]
+        (throw (ex-info (or error "AGY delivery failed")
+                        {:type (if type (keyword type) :agy-delivery-failed)}))))
     (when-not (= 200 (:status response))
       (throw (ex-info "AGY dispatcher inbox unavailable; check cch serve and run cch control install"
                       {:type :agy-inbox-unavailable})))
