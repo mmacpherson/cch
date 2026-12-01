@@ -122,7 +122,17 @@
              "  quantiles TEXT NOT NULL,"
              "  p_cap REAL,"
              "  UNIQUE (model, agent, window_key, resets_at, hour)"
-             ");")}])
+             ");")}
+   ;; Covering indexes for normalized /usage and forecast queries
+   ;; (claude-code-hooks-dl3). idx_usage_observations_window is a strict
+   ;; superset of idx_usage_observations_forecast (adding used_percentage),
+   ;; so drop the redundant index to avoid extra write overhead.
+   {:id "0012-usage-observations-covering-indexes"
+    :up (str "CREATE INDEX IF NOT EXISTS idx_usage_observations_window "
+             "ON usage_observations(agent, window_key, resets_at, observed_at, used_percentage);"
+             "CREATE INDEX IF NOT EXISTS idx_usage_observations_time "
+             "ON usage_observations(agent, window_key, observed_at, used_percentage, resets_at);"
+             "DROP INDEX IF EXISTS idx_usage_observations_forecast;")}])
 
 (defn migration-ids
   "Ordered ids of every defined migration. Public so tests and

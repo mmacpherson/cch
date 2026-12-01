@@ -330,7 +330,7 @@
         reset (+ now 3600)]
     (with-redefs [cch.forecast/learned-prior          (fn [_ _] nil)
                   cch.forecast/latest-resets-at       (fn [_ _] reset)
-                  cch.forecast/filtered-samples       (fn [_ _ _] [{:ts now :pct 10.0 :resets-at reset}])
+                  cch.forecast/filtered-samples       (fn [& _] [{:ts now :pct 10.0 :resets-at reset}])
                   cch.forecast/raw-sample-count       (fn [_ _ _] 0)
                   cch.forecast/historical-final-pcts  (fn [_ _] nil)
                   cch.projections/rate-bayes-projection
@@ -387,3 +387,58 @@
         (is (= (:observed_at compact) (:observed_at web)))
         (is (= (:scope compact) (:scope web)))
         (is (= (:age_secs compact) (:age_secs web)))))))
+
+(deftest scoped-filtered-samples-matches-unscoped-filter-and-uses-covering-indexes
+  (with-fresh-bg
+    (fn []
+      (let [ds {:dbtype "sqlite" :dbname (db/db-path)}
+            now (* 360 (quot (.getEpochSecond (java.time.Instant/now)) 360))
+            r1 (- now 7200)
+            r2 (+ now 7200)
+            since (str (java.time.Instant/ofEpochSecond (- r2 (* 7 86400))))
+            rows [[(- now 9000) r1 20.0]
+                  [(- now 8000) r1 35.0]
+                  [(- now 3000) r2 10.0]
+                  [(- now 2400) r2 8.0]   ;; stale dip — dropped by monotone filter
+                  [(- now 1800) r2 15.0]
+                  [(- now 1700) r2 16.0]  ;; same 360s bucket as -1800
+                  [(- now 600)  r2 22.0]]]
+        (doseq [[idx [ts reset pct]] (map-indexed vector rows)]
+          (jdbc/execute!
+            ds
+            [(str "INSERT INTO usage_observations "
+                  "(event_id,schema_version,observed_at,agent,window_key,"
+                  "used_percentage,resets_at,publishable) "
+                  "VALUES (?,1,?,'claude-code','seven_day',?,?,1)")
+             (str "scoped-sample-" idx) (* ts 1000) pct reset]))
+        (binding [cch.forecast/*usage-source* :normalized]
+          (let [unscoped (->> (#'cch.forecast/filtered-samples "claude-code" since :seven-day)
+                              (filterv #(= (:resets-at %) r2)))
+                scoped   (#'cch.forecast/filtered-samples "claude-code" since :seven-day r2)]
+            (is (= unscoped scoped)
+                "resets_at pushdown must return identical monotone/bucketed samples")
+            (is (= [10.0 15.0 22.0] (mapv :pct scoped))))
+          (testing "normalized forecast queries use covering indexes"
+            (let [plan-str (fn [sql]
+                             (apply str (map :detail (db/query (str "EXPLAIN QUERY PLAN " sql)))))]
+              (is (re-find #"COVERING INDEX idx_usage_observations_time"
+                           (plan-str "SELECT resets_at FROM usage_observations WHERE window_key='seven_day' AND used_percentage>0 AND agent='claude-code' ORDER BY observed_at DESC, id DESC LIMIT 1")))
+              (is (re-find #"COVERING INDEX idx_usage_observations_time"
+                           (plan-str "SELECT COUNT(*) FROM usage_observations WHERE observed_at >= 0 AND window_key='seven_day' AND agent='claude-code'")))
+              (is (re-find #"COVERING INDEX idx_usage_observations_window"
+                           (plan-str (#'cch.forecast/historical-finals-sql "claude-code" :seven-day)))))))))))
+
+(deftest build-current-window-fetches-historical-finals-once
+  (let [finals-calls (atom 0)
+        now (.getEpochSecond (java.time.Instant/now))
+        reset (+ now 3600)]
+    (with-redefs [cch.forecast/latest-resets-at      (fn [_ _] reset)
+                  cch.forecast/filtered-samples      (fn [& _] [{:ts now :pct 10.0 :resets-at reset}])
+                  cch.forecast/raw-sample-count      (fn [_ _ _] 1)
+                  cch.forecast/model-projection      (fn [& _] nil)
+                  cch.forecast/historical-final-pcts (fn [_ _]
+                                                       (swap! finals-calls inc)
+                                                       [80.0 90.0])]
+      (let [bundle (#'cch.forecast/build-current-window "claude-code" :seven-day)]
+        (is (= 1 @finals-calls) "build-current-window should query historical finals once, not twice")
+        (is (some? bundle))))))

@@ -84,60 +84,65 @@
 
 (defn- filtered-samples
   "Fetch rate-limit samples for `window-key` since `since-iso`, scoped to
-   `agent`, with drop-stale and time-bucket thinning done in SQL via
-   window functions."
-  [agent since-iso window-key]
-  (let [wpath  (window-sql-path window-key)
-        bucket (bucket-secs window-key)
-        source (if (normalized-source?)
-                 (format
-                   (str "SELECT CAST(observed_at / 1000 AS INTEGER) AS ts,"
-                        " used_percentage AS pct,resets_at"
-                        " FROM usage_observations"
-                        " WHERE observed_at >= CAST(strftime('%%s','%s') AS INTEGER) * 1000"
-                        " AND window_key='%s' %s"
-                        " ORDER BY observed_at ASC")
-                   since-iso wpath (agent-clause agent))
-                 (format
-                   (str "SELECT CAST(strftime('%%s', timestamp) AS INTEGER) AS ts,"
-                        " json_extract(payload, '$.rate_limits.%s.used_percentage') AS pct,"
-                        " json_extract(payload, '$.rate_limits.%s.resets_at') AS resets_at"
-                        " FROM context_snapshots"
-                        " WHERE timestamp >= '%s'"
-                        " AND json_extract(payload, '$.rate_limits.%s.used_percentage') IS NOT NULL"
-                        " AND session_id NOT LIKE 'test%%' %s"
-                        " ORDER BY timestamp ASC")
-                   wpath wpath since-iso wpath (agent-clause agent)))
-        sql    (str "WITH samples AS (" source "), "
-                   "fresh AS ("
-                   "  SELECT *,"
-                   "    MAX(pct) OVER ("
-                   "      PARTITION BY resets_at"
-                   "      ORDER BY ts"
-                   "      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"
-                   "    ) AS prev_max"
-                   "  FROM samples"
-                   "), "
-                   "monotone AS ("
-                   "  SELECT * FROM fresh"
-                   "  WHERE pct >= COALESCE(prev_max, 0)"
-                   "), "
-                   "bucketed AS ("
-                   "  SELECT *,"
-                   "    ROW_NUMBER() OVER ("
-                   "      PARTITION BY resets_at, ts / " bucket
-                   "      ORDER BY ts"
-                   "    ) AS bucket_rn"
-                   "  FROM monotone"
-                   ") "
-                   "SELECT ts, pct, resets_at FROM bucketed"
-                   " WHERE bucket_rn = 1"
-                   " ORDER BY ts")]
-    (some->> (db/query sql)
-             (mapv (fn [{:keys [ts pct resets_at]}]
-                     {:ts        (long ts)
-                      :pct       (double pct)
-                      :resets-at (long resets_at)})))))
+   `agent` (and optionally to a single `resets-at` window), with drop-stale
+   and time-bucket thinning done in SQL via window functions."
+  ([agent since-iso window-key]
+   (filtered-samples agent since-iso window-key nil))
+  ([agent since-iso window-key resets-at]
+   (let [wpath  (window-sql-path window-key)
+         bucket (bucket-secs window-key)
+         reset-clause (if (some? resets-at)
+                        (format " AND resets_at = %d " (long resets-at))
+                        "")
+         source (if (normalized-source?)
+                  (format
+                    (str "SELECT CAST(observed_at / 1000 AS INTEGER) AS ts,"
+                         " used_percentage AS pct,resets_at"
+                         " FROM usage_observations"
+                         " WHERE observed_at >= CAST(strftime('%%s','%s') AS INTEGER) * 1000"
+                         " AND window_key='%s' %s %s"
+                         " ORDER BY observed_at ASC")
+                    since-iso wpath (agent-clause agent) reset-clause)
+                  (format
+                    (str "SELECT CAST(strftime('%%s', timestamp) AS INTEGER) AS ts,"
+                         " json_extract(payload, '$.rate_limits.%s.used_percentage') AS pct,"
+                         " json_extract(payload, '$.rate_limits.%s.resets_at') AS resets_at"
+                         " FROM context_snapshots"
+                         " WHERE timestamp >= '%s'"
+                         " AND json_extract(payload, '$.rate_limits.%s.used_percentage') IS NOT NULL"
+                         " AND session_id NOT LIKE 'test%%' %s"
+                         " ORDER BY timestamp ASC")
+                    wpath wpath since-iso wpath (agent-clause agent)))
+         sql    (str "WITH samples AS (" source "), "
+                     "fresh AS ("
+                     "  SELECT *,"
+                     "    MAX(pct) OVER ("
+                     "      PARTITION BY resets_at"
+                     "      ORDER BY ts"
+                     "      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"
+                     "    ) AS prev_max"
+                     "  FROM samples"
+                     "), "
+                     "monotone AS ("
+                     "  SELECT * FROM fresh"
+                     "  WHERE pct >= COALESCE(prev_max, 0)"
+                     "), "
+                     "bucketed AS ("
+                     "  SELECT *,"
+                     "    ROW_NUMBER() OVER ("
+                     "      PARTITION BY resets_at, ts / " bucket
+                     "      ORDER BY ts"
+                     "    ) AS bucket_rn"
+                     "  FROM monotone"
+                     ") "
+                     "SELECT ts, pct, resets_at FROM bucketed"
+                     " WHERE bucket_rn = 1"
+                     " ORDER BY ts")]
+     (some->> (db/query sql)
+              (mapv (fn [{:keys [ts pct resets_at]}]
+                      {:ts        (long ts)
+                       :pct       (double pct)
+                       :resets-at (long resets_at)}))))))
 
 (defn- raw-sample-count
   "Total row count before filtering for `agent` — for the /usage page's
@@ -339,18 +344,30 @@
 
 (def ^:private model-agents ["claude-code" "codex" "agy"])
 
+(def ^:private fleet-profile-cache (atom {}))
+(def ^:private fleet-profile-ttl-secs 3600)
+
 (defn- fleet-profile
   "The production activity profile: one fleet shape of daily harmonics fit
-  to every local agent/window (cch.usage-model/fleet-harmonic-profile)."
+  to every local agent/window (cch.usage-model/fleet-harmonic-profile).
+  Cached per [db-path zone-id] for 1 hour so switching tabs or expiring the
+  30s window-cache does not refit all six agent/window series."
   [now]
-  (model/fleet-harmonic-profile
-    (into {}
-          (for [a model-agents
-                wk [:seven-day :five-hour]
-                :let [rows (hourly-rows a wk)]
-                :when (seq rows)]
-            [[a wk] (model/hour-series (model/windows rows (model/specs wk)) now)]))
-    (ZoneId/systemDefault)))
+  (let [zone (ZoneId/systemDefault)
+        k    [(db/db-path) (.getId zone)]
+        {:keys [ts profile]} (get @fleet-profile-cache k)]
+    (if (and profile (< (- now ts) fleet-profile-ttl-secs))
+      profile
+      (let [fresh (model/fleet-harmonic-profile
+                    (into {}
+                          (for [a model-agents
+                                wk [:seven-day :five-hour]
+                                :let [rows (hourly-rows a wk)]
+                                :when (seq rows)]
+                            [[a wk] (model/hour-series (model/windows rows (model/specs wk)) now)]))
+                    zone)]
+        (swap! fleet-profile-cache assoc k {:ts now :profile fresh})
+        fresh))))
 
 (defn- fitted-model
   "Fit for [agent window-key]; see cached-fit."
@@ -449,17 +466,18 @@
     (let [now (.getEpochSecond (Instant/now))
           span (span-secs window-key)
           since (epoch->iso (- resets-at span))
-          observed (->> (filtered-samples agent since window-key)
+          observed (->> (filtered-samples agent since window-key resets-at)
                         (filter #(= (:resets-at %) resets-at))
                         (mapv #(select-keys % [:ts :pct])))
-          {:keys [prior-mu prior-sigma]} (window-priors agent window-key)]
+          finals (historical-final-pcts agent window-key)
+          {:keys [prior-mu prior-sigma]} (prior-params window-key (or finals []))]
       (summary/build
         {:agent agent :window-key window-key :span-secs span
          :resets-at resets-at :now now :observed observed
          :scope :local
          :samples (or (raw-sample-count agent since window-key) 0)
          :prior-mu prior-mu :prior-sigma prior-sigma
-         :historical-finals (historical-final-pcts agent window-key)
+         :historical-finals finals
          :project (fn [obs info]
                     (or (model-projection agent window-key now resets-at (:last-pct info))
                         (proj/rate-bayes-projection obs info)))}))))
@@ -554,11 +572,12 @@
   (when-let [{:keys [now resets-at last-pct projection observed] :as data}
              (current-window agent window-key)]
     (when (and (normalized-source?) (ledger/due? [agent window-key] now))
-      (let [{:keys [prior-mu prior-sigma]} (window-priors agent window-key)
+      (let [finals (historical-final-pcts agent window-key)
+            {:keys [prior-mu prior-sigma]} (prior-params window-key (or finals []))
             info {:now now :resets-at resets-at :last-pct last-pct
                   :window-start (:window-start data)
                   :prior-mu prior-mu :prior-sigma prior-sigma
-                  :historical-finals (historical-final-pcts agent window-key)}]
+                  :historical-finals finals}]
         (record-ledger! agent window-key now resets-at last-pct projection
                         (proj/rate-bayes-projection observed info))))
     (summary/statusline data)))

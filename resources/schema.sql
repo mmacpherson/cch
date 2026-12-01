@@ -85,8 +85,16 @@ CREATE TABLE IF NOT EXISTS usage_observations (
   received_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_usage_observations_forecast
-  ON usage_observations(agent, window_key, resets_at, observed_at);
+-- Covering indexes for normalized usage forecast queries:
+-- * window: index-only scans for active-window samples (resets_at = ?),
+--   completed-window finals (GROUP BY resets_at, MAX(used_percentage)), and
+--   cold hourly aggregates.
+-- * time: index-only reverse scan for latest-resets-at (ORDER BY observed_at
+--   DESC LIMIT 1), raw-sample-count, and incremental hourly-rows refreshes.
+CREATE INDEX IF NOT EXISTS idx_usage_observations_window
+  ON usage_observations(agent, window_key, resets_at, observed_at, used_percentage);
+CREATE INDEX IF NOT EXISTS idx_usage_observations_time
+  ON usage_observations(agent, window_key, observed_at, used_percentage, resets_at);
 CREATE INDEX IF NOT EXISTS idx_usage_observations_publish
   ON usage_observations(publishable, id);
 
