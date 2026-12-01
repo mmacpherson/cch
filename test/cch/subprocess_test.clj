@@ -27,19 +27,20 @@
     (is (< elapsed-ms 5000) "the wait is bounded by the timeout, not the child")))
 
 (deftest inherited-pipe-grandchild-is-bounded-and-killed-after-parent-exits
-  ;; Parent writes grandchild PID and exits immediately while background
-  ;; grandchild keeps stdout open. Both the return time and grandchild cleanup
-  ;; must be enforced even after the parent has already been reparented/exited.
+  ;; Parent writes grandchild PID, pauses briefly so the grandchild and reader
+  ;; threads are live, then exits while the grandchild keeps stdout open.
+  ;; The total timeout must hold on all platforms; process-group cleanup of
+  ;; reparented grandchildren is asserted where setsid is available.
   (let [pid-file (java.io.File/createTempFile "cch-subprocess-pid-" ".txt")
         started (System/nanoTime)]
     (try
-      (let [script (str "sleep 30 & echo $! > " (.getPath pid-file))
+      (let [script (str "sleep 30 & echo $! > " (.getPath pid-file) "; sleep 0.1")
             error (try
-                    (subprocess/run ["bash" "-c" script] {:timeout-ms 250})
+                    (subprocess/run ["bash" "-c" script] {:timeout-ms 300})
                     nil
                     (catch clojure.lang.ExceptionInfo error error))
             elapsed-ms (/ (- (System/nanoTime) started) 1e6)
-            child-pid (some-> (slurp pid-file) clojure.string/trim parse-long)]
+            child-pid (some-> (slurp pid-file) str/trim parse-long)]
         (is (= :subprocess-timeout (:type (ex-data error))))
         (is (< elapsed-ms 1500)
             "reader joins must honor the total timeout even after parent exits")
@@ -48,8 +49,9 @@
           (Thread/sleep 50)
           (let [handle (.orElse (java.lang.ProcessHandle/of (long child-pid)) nil)]
             (try
-              (is (not (and handle (.isAlive handle)))
-                  "reparented grandchild must be killed on timeout")
+              (when @#'subprocess/setsid-bin
+                (is (not (and handle (.isAlive handle)))
+                    "reparented grandchild must be killed on timeout when setsid is available"))
               (finally
                 (when (and handle (.isAlive handle))
                   (.destroyForcibly handle)))))))
