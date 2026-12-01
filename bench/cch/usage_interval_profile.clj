@@ -22,6 +22,7 @@
   (let [flat (vec (repeat 168 1.0))]
     (mapv (fn [[cell data]]
             (let [spec (model/specs (second cell)) zeros (double-array 24)
+                  bin-usage (double-array 24) bin-exposure (double-array 24) constant (volatile! 0.0)
                   observations
                   (vec (keep
                          (fn [{:keys [t0 t1 count censor start-range]}]
@@ -31,14 +32,22 @@
                                             (mapv (fn [{:keys [weight observed-pieces]}]
                                                     {:weight weight :exposure (exposure observed-pieces)})
                                                   (interval/quadrature-branches flat zone spec start-range t1 :order quadrature-order))
-                                            [{:weight 1.0 :exposure (exposure (interval/block-pieces flat zone spec t0 t1))}])]
-                             (if (and (zero? count) (= :exact censor) (nil? start-range))
-                               (let [^doubles hours (:exposure (first branches))]
-                                 (dotimes [h 24] (aset zeros h (+ (aget zeros h) (aget hours h))))
-                                 nil)
-                               {:count count :censor censor :branches branches})))
+                                            [{:weight 1.0 :exposure (exposure (interval/block-pieces flat zone spec t0 t1))}])
+                                   ^doubles hours (:exposure (first branches))
+                                   bins (keep-indexed (fn [h a] (when (pos? a) h)) hours)]
+                               (cond
+                                 (and (zero? count) (= :exact censor) (nil? start-range))
+                                 (do (dotimes [h 24] (aset zeros h (+ (aget zeros h) (aget hours h)))) nil)
+                                 (and (= :exact censor) (nil? start-range) (= 1 (clojure.core/count bins)))
+                                 (let [h (first bins) amount (aget hours h)]
+                                   (aset bin-usage h (+ (aget bin-usage h) (double count)))
+                                   (aset bin-exposure h (+ (aget bin-exposure h) amount))
+                                   (vswap! constant + (- (* count (Math/log amount)) (num/log-gamma (double (inc count)))))
+                                   nil)
+                                 :else {:count count :censor censor :branches branches})))
                          (:intervals data)))]
-              {:cell cell :zero-exposure zeros :observations observations}))
+              {:cell cell :zero-exposure zeros :bin-usage bin-usage :bin-exposure bin-exposure
+               :constant @constant :observations observations}))
           (sort-by key by-cell))))
 
 (defn profile
@@ -70,9 +79,13 @@
   are a map cell->mean count per unit profile exposure."
   [prepared profile scales]
   (reduce + 0.0
-          (for [{:keys [cell zero-exposure observations]} prepared
+          (for [{:keys [cell zero-exposure observations bin-usage bin-exposure constant]} prepared
                 :let [c (double (get scales cell))]]
-            (+ (- (* c (mass zero-exposure profile)))
+            (+ (- (* c (mass zero-exposure profile))) (double constant)
+               (reduce + 0.0 (for [h (range 24)
+                                   :let [y (aget ^doubles bin-usage h) exposure (aget ^doubles bin-exposure h)
+                                         rate (* c (double (nth profile h)))]]
+                               (- (* y (Math/log rate)) (* exposure rate))))
                (reduce + 0.0
                        (for [{:keys [count censor branches]} observations
                              :let [terms (mapv (fn [{:keys [weight exposure]}]
@@ -87,12 +100,12 @@
   The best penalized objective cannot worsen from the initial flat profile.
   `max-iter` bounds experiments; a limit hit is reported as unconverged."
   [prepared & {:keys [harmonics ridge max-iter tol] :or {harmonics 4 ridge 1e-3 max-iter 4000 tol 1e-7}}]
-  (let [prepared (vec (filter #(pos? (reduce + 0 (map :count (:observations %)))) prepared))
+  (let [prepared (vec (filter #(pos? (+ (reduce + (:bin-usage %)) (reduce + 0 (map :count (:observations %))))) prepared))
         cells (mapv :cell prepared) d (* 2 harmonics)
         flat (vec (repeat 168 1.0))
-        rates (mapv (fn [{:keys [zero-exposure observations]}]
-                      (/ (double (reduce + (map :count observations)))
-                         (max 1e-9 (+ (mass zero-exposure flat)
+        rates (mapv (fn [{:keys [zero-exposure observations bin-usage bin-exposure]}]
+                      (/ (double (+ (reduce + bin-usage) (reduce + (map :count observations))))
+                         (max 1e-9 (+ (mass zero-exposure flat) (mass bin-exposure flat)
                                       (reduce + (for [{:keys [branches]} observations b branches]
                                                   (* (:weight b) (mass (:exposure b) flat)))))))) prepared)
         start (into (vec (repeat d 0.0)) (map #(Math/log (max 1e-9 %)) rates))

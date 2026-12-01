@@ -104,3 +104,48 @@
       (is (> ((:positive-log-density ab) y) -20.0))
       (is (close? ((:positive-log-density ab) y) ((:positive-log-density ba) y) 2e-7))
       (is (close? 1.0 (+ (Math/exp ((:log-tail ab) y)) (Math/exp ((:log-cdf ab) y))) 2e-8)))))
+
+(deftest positive-interval-excludes-zero-atom-and-conserves-subdivision
+  (doseq [[lambda beta lo mid hi] [[1.2 0.8 0.0 0.7 1.7]
+                                   [0.01 3.0 1.0 5.0 100.0]
+                                   [1000.0 100000.0 0.009 0.010 0.011]]]
+    (let [p (cp/positive-interval-probability lambda beta lo hi)
+          parts (+ (cp/positive-interval-probability lambda beta lo mid)
+                   (cp/positive-interval-probability lambda beta mid hi))]
+      (is (close? p parts (* 2e-9 (max 1e-300 p))))
+      (is (<= 0.0 p 1.0))))
+  (is (close? (- 1.0 (Math/exp -1.2)) (cp/positive-interval-probability 1.2 0.8 0.0 1000.0) 1e-12)))
+
+(deftest first-moment-identity-and-adversarial-intervals
+  (doseq [[lambda beta y] [[0.001 0.1 0.001] [1.2 0.8 1.7] [20.0 10.0 0.1]
+                           [1000.0 100000.0 0.010] [1000.0 100000.0 1.0]]]
+    (let [mean (/ lambda beta)
+          truncated (cp/truncated-first-moment lambda beta y)
+          tail (cp/tail-first-moment lambda beta y)]
+      (is (<= 0.0 truncated (* mean (+ 1.0 1e-12))))
+      (is (<= 0.0 tail (* mean (+ 1.0 1e-12))))
+      (is (close? mean (+ truncated tail) (* 1e-10 mean)))))
+  (doseq [[lambda beta lo hi] [[1.2 0.8 1.0 1.0000000001]
+                               [0.001 10.0 100.0 100.00000001]
+                               [1000.0 100000.0 0.009999 0.010001]]]
+    (let [lp (cp/log-positive-interval-probability lambda beta lo hi)
+          lm (cp/log-positive-interval-first-moment lambda beta lo hi)
+          conditional-mean (Math/exp (- lm lp))]
+      (is (Double/isFinite lp))
+      (is (Double/isFinite lm))
+      (is (<= (* lo (- 1.0 1e-10)) conditional-mean (* hi (+ 1.0 1e-10)))))))
+
+(defn write-moment-interval-fixtures [path]
+  (let [cases (for [[lambda beta lo hi] [[0.001 0.1 0.0 0.001]
+                                        [1.2 0.8 0.0 1.7]
+                                        [1.2 0.8 1.0 1.0000000001]
+                                        [0.001 10.0 100.0 100.00000001]
+                                        [20.0 10.0 0.0 0.1]
+                                        [1000.0 100000.0 0.009999 0.010001]
+                                        [1000.0 100000.0 0.0 1.0]]]
+                {:lambda lambda :beta beta :lo lo :hi hi
+                 :log-interval (cp/log-positive-interval-probability lambda beta lo hi)
+                 :log-interval-moment (cp/log-positive-interval-first-moment lambda beta lo hi)
+                 :log-truncated-moment (cp/log-truncated-first-moment lambda beta hi)
+                 :log-tail-moment (cp/log-tail-first-moment lambda beta hi)})]
+    (spit path (json/generate-string cases))))

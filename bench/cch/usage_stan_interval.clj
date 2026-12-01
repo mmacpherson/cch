@@ -5,7 +5,9 @@
   job, or production forecasting. The authoritative observation/clock layer
   is cch.usage-intervals. No hourly count allocation or delta rounding occurs."
   (:require [cch.usage-intervals :as intervals]
-            [cheshire.core :as json]))
+            [cheshire.core :as json]
+            [cch.usage-model :as model]
+            [cch.usage-model-context :as context]))
 
 (def ^:private uniform-profile (vec (repeat 168 1.0)))
 (def ^:private type-index {:seven-day 1 :five-hour 2})
@@ -22,6 +24,27 @@
 
 (defn- csr [groups]
   (vec (reductions + 1 (map count groups))))
+
+(defn- boundary-at? [zone spec t]
+  (and (zero? (mod (double t) 3600.0)) (model/block-start? zone spec (long t))))
+
+(defn- continuation-context [cell data zone spec]
+  (let [last-interval (peek (:intervals data))
+        filter-time (:t1 last-interval)
+        reading (or (peek (:readings data))
+                    (when (and (:raw-end-pct last-interval) (:reset last-interval))
+                      {:ts filter-time :pct (:raw-end-pct last-interval) :reset (:reset last-interval)}))
+        anchor (when reading
+                 (assoc (select-keys reading [:ts :pct :reset])
+                        :level (when (= :native-integer (get-in data [:measurement :kind]))
+                                 (intervals/resolved-native-level (:pct reading)))))
+        bounds {:first-time (:t0 (first (:intervals data))) :filter-time filter-time
+                :last-reading-time (:ts reading) :reset (:reset reading)}]
+    {:cell cell :measurement (:measurement data) :anchor anchor :filter-time filter-time
+     :filter-phase (if (boundary-at? zone spec filter-time) :before-boundary-transition :inside-block)
+     :zone-id (.getId ^java.time.ZoneId zone)
+     :spec (select-keys spec [:block-hours :anchor-hour :span-secs :path-step-secs])
+     :input-context (context/input-context data bounds)}))
 
 (defn- prepare-cell [cell observation-data zone spec order]
   (let [ivs (vec (:intervals observation-data))
@@ -67,7 +90,8 @@
       (doseq [iv observations]
         (when-not (< (Math/abs (- 1.0 (reduce + (map :weight (:branches iv))))) 1e-9)
           (throw (ex-info "Reset quadrature weights do not sum to one" {:cell cell}))))
-      {:cell cell :block-gap (vec (cons 1 (map - (rest used-blocks) used-blocks)))
+      {:cell cell :continuation (continuation-context cell observation-data zone spec)
+       :block-gap (vec (cons 1 (map - (rest used-blocks) used-blocks)))
        :observations
        (mapv (fn [iv]
                (assoc iv :end-block (compact (block-of (Math/nextDown (double (:t1 iv)))))
@@ -120,6 +144,8 @@
     {:model :r8-continuous-interval-v1 :observation-contract 1
      :quadrature-order quadrature-order
      :cells (mapv :cell prepared)
+     :state-model :continuous-ar1-negative-binomial
+     :cell-contexts (mapv :continuation prepared)
      :data {:C (count prepared) :T 2
             :ctype (mapv #(type-index (second (:cell %))) prepared)
             :x0 (mapv #(unconstrained (get prior-centers %)) [:seven-day :five-hour])

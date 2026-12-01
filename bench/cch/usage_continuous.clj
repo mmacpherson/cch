@@ -81,32 +81,32 @@
               (+ (Math/log lambda) (Math/log beta) (- lambda) (- x))
               (+ (- lambda) (- x) (- (Math/log y)) (bessel-series-log z 1))))))
 
-(defn- strict-log-tail-unit
-  "log P(N > M), N~Poisson(lambda), M~Poisson(x), independently.
-  This is the strict positive-amount tail, including at x=0. The terms
-  Poisson(N=n)*P(M<n) are log-concave; after their mode the decreasing
-  term ratio bounds the entire remaining tail. No 1-CDF subtraction."
-  [lambda x]
-  (when-not (Double/isFinite (double x))
-    (throw (ex-info "Compound-Poisson reference range exceeded" {:reason :reference-budget})))
-  (cond
-    (zero? lambda) Double/NEGATIVE_INFINITY
-    (zero? x) (log-one-minus-exp (- lambda))
-    :else
-    (loop [n 1 log-poisson (+ (- lambda) (Math/log lambda))
-           log-mass-m (- x) log-q (- x) previous Double/NEGATIVE_INFINITY
-           total Double/NEGATIVE_INFINITY]
-      (when (>= n max-terms)
-        (throw (ex-info "Compound-Poisson tail exceeds reference budget" {:reason :reference-budget})))
-      (let [term (+ log-poisson log-q)
-            total (log-add total term)
-            log-ratio (- term previous)]
-        (if (and (neg? log-ratio)
-                 (< (+ term log-ratio (- (log-one-minus-exp log-ratio)) (- total)) (Math/log tolerance)))
-          (min 0.0 total)
-          (let [next-mass (+ log-mass-m (Math/log x) (- (Math/log n)))]
-            (recur (inc n) (+ log-poisson (Math/log lambda) (- (Math/log (inc n))))
-                   next-mass (log-add log-q next-mass) term total)))))))
+(defn- poisson-gap-log-prob
+  "log P(A>=B+gap), A~Poisson(a), B~Poisson(b), gap positive integer.
+  Sum Poisson(A=n)*P(B<=n-gap), with a decreasing-ratio remainder bound."
+  [a b gap]
+  (when-not (and (Double/isFinite (double a)) (Double/isFinite (double b))
+                 (<= 0 a) (<= 0 b) (pos-int? gap))
+    (throw (ex-info "Invalid Poisson comparison" {:reason :reference-budget})))
+  (if (zero? a) Double/NEGATIVE_INFINITY
+      (loop [n gap log-poisson (+ (- a) (* gap (Math/log a))
+                                  (- (if (= gap 1) 0.0 (num/log-gamma (inc gap)))))
+             log-mass-b (- b) log-q (- b) previous Double/NEGATIVE_INFINITY
+             total Double/NEGATIVE_INFINITY]
+        (when (>= n max-terms)
+          (throw (ex-info "Poisson comparison exceeds reference budget" {:reason :reference-budget})))
+        (let [term (+ log-poisson log-q) total (log-add total term) log-ratio (- term previous)]
+          (if (and (neg? log-ratio)
+                   (< (+ term log-ratio (- (log-one-minus-exp log-ratio)) (- total)) (Math/log tolerance)))
+            (min 0.0 total)
+            (let [next-mass (+ log-mass-b (Math/log b) (- (Math/log (inc (- n gap)))))]
+              (recur (inc n) (+ log-poisson (Math/log a) (- (Math/log (inc n))))
+                     next-mass (log-add log-q next-mass) term total)))))))
+
+(defn- strict-log-tail-unit [lambda x]
+  (cond (zero? lambda) Double/NEGATIVE_INFINITY
+        (zero? x) (log-one-minus-exp (- lambda))
+        :else (poisson-gap-log-prob lambda x 1)))
 
 (defn strict-log-tail
   "log P(Y>y), with P(Y>0)=1-exp(-lambda)."
@@ -122,16 +122,105 @@
   (if (zero? threshold) 0.0 (strict-log-tail-unit lambda (* beta threshold))))
 
 (defn log-cdf
-  "log P(Y<=y), including the zero atom. Evaluate the other Poisson tail
-  plus equal-count probability directly, avoiding 1-survival cancellation."
+  "log P(Y<=y), including the zero atom. Use the smaller direct Poisson
+  tail; the equal-count Bessel term protects the lower CDF near the atom."
   [lambda beta y]
   (valid-parameters! lambda beta) (validate-y! y)
   (cond
     (zero? lambda) 0.0
     (zero? y) (- lambda)
-    :else (let [x (* beta y)
-                equal (+ (- lambda) (- x) (bessel-series-log (* lambda x) 0))]
-            (min 0.0 (log-add (strict-log-tail-unit x lambda) equal)))))
+    :else (let [x (* beta y) sf (strict-log-tail-unit lambda x)]
+            (if (< sf (Math/log 0.5))
+              (log-one-minus-exp sf)
+              (let [equal (+ (- lambda) (- x) (bessel-series-log (* lambda x) 0))]
+                (min 0.0 (log-add (strict-log-tail-unit x lambda) equal)))))))
+
+(declare integrate-relative characteristic-knots)
+
+(defn- interval-quadrature-log [lambda beta lo hi moment?]
+  (let [knots (filter #(< lo % hi)
+                      (characteristic-knots (/ lambda beta) (/ (* 2.0 lambda) (* beta beta)) (/ 1.0 beta)))
+        value-log (fn [x] (+ (positive-log-density lambda beta x)
+                              (if moment? (if (zero? x) Double/NEGATIVE_INFINITY (Math/log x)) 0.0)))
+        shift (reduce max (map value-log (concat [lo hi (* 0.5 (+ lo hi))] knots)))
+        integral (integrate-relative #(Math/exp (- (value-log %) shift)) lo hi knots)]
+    (when-not (and (pos? integral) (Double/isFinite integral))
+      (throw (ex-info "Positive interval reference quadrature failed" {:reason :reference-quadrature})))
+    (+ shift (Math/log integral))))
+
+(defn- stable-interval-difference [a b fallback]
+  ;; Equal/incorrectly ordered tails cannot justify a negative or zero
+  ;; interval mass. Near cancellation use a positive, seeded integral.
+  (if (> (- a b) 1e-3)
+    (+ a (log-one-minus-exp (- b a)))
+    (fallback)))
+
+(defn log-positive-interval-probability
+  "log P(lo<Y<=hi), excluding the atom when lo=0. Choose smaller tails;
+  near cancellation falls back to positive seeded quadrature, never clamping
+  a negative CDF difference. Endpoint amounts remain exact raw values."
+  [lambda beta lo hi]
+  (valid-parameters! lambda beta) (validate-y! lo) (validate-y! hi)
+  (when (> lo hi) (throw (ex-info "Reversed positive interval" {})))
+  (if (or (= lo hi) (zero? lambda)) Double/NEGATIVE_INFINITY
+      (let [sf-lo (strict-log-tail lambda beta lo) sf-hi (strict-log-tail lambda beta hi)
+            fallback #(interval-quadrature-log lambda beta lo hi false)]
+        (if (or (< sf-lo (Math/log 0.5)) (> (- sf-lo sf-hi) 0.1))
+          (stable-interval-difference sf-lo sf-hi fallback)
+          (stable-interval-difference (log-cdf lambda beta hi) (log-cdf lambda beta lo) fallback)))))
+
+(defn positive-interval-probability [lambda beta lo hi]
+  (Math/exp (log-positive-interval-probability lambda beta lo hi)))
+
+(defn- log-moment-complement-probability [lambda x]
+  ;; P(M<=N+1)=P(N>M)+P(N=M)+P(M=N+1). These are all positive terms.
+  (if (zero? x) 0.0
+      (log-add (strict-log-tail-unit lambda x)
+               (log-add (+ (- lambda) (- x) (bessel-series-log (* lambda x) 0))
+                        (+ (positive-log-density lambda 1.0 x) (Math/log x) (- (Math/log lambda)))))))
+
+(defn log-truncated-first-moment
+  "log E[Y*1(Y<=y)]. CP identity: (lambda/beta)*P(M>=N+2),
+  M~Poisson(beta*y), N~Poisson(lambda). No endpoint coarsening."
+  [lambda beta y]
+  (valid-parameters! lambda beta) (validate-y! y)
+  (if (or (zero? lambda) (zero? y)) Double/NEGATIVE_INFINITY
+      (let [x (* beta y) log-mean (- (Math/log lambda) (Math/log beta))]
+        (cond
+          (zero? x) (+ (Math/log lambda) (Math/log beta) (* 2.0 (Math/log y)) (- lambda) (- (Math/log 2.0)))
+          (<= x (+ lambda 16.0)) (+ log-mean (poisson-gap-log-prob x lambda 2))
+          :else (let [complement (log-moment-complement-probability lambda x)]
+                  (+ log-mean (if (< complement (Math/log 0.5)) (log-one-minus-exp complement)
+                                  (poisson-gap-log-prob x lambda 2))))))))
+
+(defn log-tail-first-moment
+  "log E[Y*1(Y>y)], evaluated directly on the small complementary side."
+  [lambda beta y]
+  (valid-parameters! lambda beta) (validate-y! y)
+  (if (zero? lambda) Double/NEGATIVE_INFINITY
+      (let [log-mean (- (Math/log lambda) (Math/log beta)) x (* beta y)]
+        (if (or (zero? y) (zero? x)) log-mean
+            (+ log-mean (log-moment-complement-probability lambda x))))))
+
+(defn truncated-first-moment [lambda beta y]
+  (Math/exp (log-truncated-first-moment lambda beta y)))
+
+(defn tail-first-moment [lambda beta y]
+  (Math/exp (log-tail-first-moment lambda beta y)))
+
+(defn log-positive-interval-first-moment
+  "log E[Y*1(lo<Y<=hi)], using the smaller first-moment tail."
+  [lambda beta lo hi]
+  (valid-parameters! lambda beta) (validate-y! lo) (validate-y! hi)
+  (when (> lo hi) (throw (ex-info "Reversed positive interval" {})))
+  (if (or (= lo hi) (zero? lambda)) Double/NEGATIVE_INFINITY
+      (let [hi-moment (log-truncated-first-moment lambda beta hi)
+            log-mean (- (Math/log lambda) (Math/log beta))
+            fallback #(interval-quadrature-log lambda beta lo hi true)]
+        (if (< (- hi-moment log-mean) (Math/log 0.5))
+          (stable-interval-difference hi-moment (log-truncated-first-moment lambda beta lo) fallback)
+          (stable-interval-difference (log-tail-first-moment lambda beta lo)
+                                      (log-tail-first-moment lambda beta hi) fallback)))))
 
 (defn log-emission
   "Mixed observation law: exact zero is atom probability, positive exact

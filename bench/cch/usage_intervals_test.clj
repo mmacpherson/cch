@@ -53,6 +53,54 @@
     (is (thrown? clojure.lang.ExceptionInfo
                  (interval/observations "claude-code" [[(+ t0 1) 28.9999 reset]] spec)))))
 
+(deftest native-resolution-policy-is-shared-and-rejects-nonfinite-values
+  (is (= 100 (interval/resolved-native-level 99.99999999999999)))
+  (is (= 0 (interval/resolved-native-level 1e-15)))
+  (is (thrown? clojure.lang.ExceptionInfo (interval/resolved-native-level Double/NaN)))
+  (is (thrown? clojure.lang.ExceptionInfo (interval/capped? {:kind :native-integer} Double/POSITIVE_INFINITY))))
+
+(deftest native-near-zero-and-cap-use-resolved-levels-with-raw-values-retained
+  (let [spec (model/specs :five-hour) reset (+ t0 18000) below-cap 99.99999999999999
+        data (interval/observations "claude-code" [[(+ t0 1) 1e-15 reset]
+                                                    [(+ t0 2) below-cap reset]
+                                                    [(+ t0 3) 100.0 reset]] spec)
+        zero-only (interval/observations "claude-code" [[(+ t0 1) 1e-15 reset]] spec)
+        p (interval/prepare data flat utc spec)
+        prediction (last (interval/forecast-path params flat utc spec p (+ t0 3) reset below-cap :n 8 :path? false))]
+    (is (= [0 100] (mapv :count (:intervals data))))
+    (is (= [:exact :at-least] (mapv :censor (:intervals data))))
+    (is (= below-cap (:raw-end-pct (peek (:intervals data)))))
+    (is (= 3 (count (:readings data))))
+    (is (empty? (:intervals zero-only)))
+    (is (interval/capped? (:measurement data) below-cap))
+    (is (not (interval/capped? {:kind :cumulative-floor} below-cap)))
+    (is (= 1.0 (:p-cap prediction)))
+    (is (every? #(== 100.0 %) (:draws prediction)))))
+
+(deftest overlapping-native-near-zero-is-an-anchor-but-genuine-agy-fraction-is-not
+  (let [spec (model/specs :five-hour) r1 (+ t0 18000) r2 (+ t0 21600)
+        raw [[(+ t0 7200) 3 r1] [(+ t0 10800) 1e-15 r2] [(+ t0 14400) 1 r2]]
+        native (interval/observations "codex" raw spec)
+        agy (interval/observations "agy" raw spec)]
+    (is (= 1 (get-in native [:diagnostics :zero-anchors])))
+    (is (= :zero-anchor (:baseline (second (:readings native)))))
+    (is (= 0 (get-in agy [:diagnostics :zero-anchors])))
+    (is (= :uncertain-reset (:baseline (second (:intervals agy)))))))
+
+(deftest every-input-row-has-an-explicit-inclusion-or-exclusion-category
+  (let [spec (model/specs :five-hour) reset (+ t0 18000)
+        rows [[(dec t0) 10 reset] [(inc reset) 11 reset]
+              [(+ t0 1) 1 reset] [(+ t0 1) 2 reset]
+              [(+ t0 2) 1 reset] [(+ t0 3) 4 reset]
+              [(+ t0 40000) 0 (+ reset 40000)]]
+        diagnostics (:diagnostics (interval/observations "codex" rows spec))]
+    (is (= {:input 7 :before-nominal-start 1 :at-or-after-reset 1 :duplicate-timestamp-reset 1
+            :uninitialized-readings 1 :stale 1 :accepted 2}
+           (select-keys diagnostics [:input :before-nominal-start :at-or-after-reset :duplicate-timestamp-reset
+                                     :uninitialized-readings :stale :accepted])))
+    (is (= (:input diagnostics) (reduce + (map diagnostics [:before-nominal-start :at-or-after-reset
+                                                           :duplicate-timestamp-reset :uninitialized-readings :stale :accepted]))))))
+
 (deftest zero-only-groups-are-presence-not-invented-demand-exposure
   (let [spec (model/specs :five-hour)
         data (interval/observations "codex" [[(+ t0 10) 0 (+ t0 (* 5 hour))]] spec)]
@@ -192,6 +240,15 @@
     (is (= 24.0 (:mass (first (:events p))))
         "retaining the count while truncating exposure changes its likelihood")
     (is (= 3 (:count (first (:events p)))))))
+
+(deftest lookback-diagnostics-distinguish-source-and-retained-observations
+  (let [spec (model/specs :five-hour)
+        a (assoc (iv t0 (+ t0 3600) 1) :known (+ t0 3600))
+        b (assoc (iv (+ t0 3600) (+ t0 7200) 2) :known (+ t0 7200))
+        p (prepared [a b] spec :since (+ t0 5000))]
+    (is (= 2 (:n-input-observations p)))
+    (is (= 1 (:n-observations p)))
+    (is (= 2 (:count (first (:events p)))))))
 
 (deftest bounded-fit-reports-its-iteration-limit
   (let [spec (model/specs :five-hour)

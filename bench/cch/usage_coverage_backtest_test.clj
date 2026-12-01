@@ -156,3 +156,46 @@
         (is (true? (get-in actual [:diagnostics :converged?])))
         (is (pos? (get-in actual [:diagnostics :evaluations])))
         (is (= optimizer num/nelder-mead))))))
+
+
+(deftest cap-scoring-resolves-only-declared-native-representation-noise
+  (let [raw 99.99999999999999
+        native {:kind :native-integer :unit-pct 1.0 :representation-tolerance 1e-9}
+        fractional {:kind :cumulative-floor :unit-pct 1.0}
+        cap-forecast {:draws (double-array [100 100 100 100])}
+        near-forecast {:draws (double-array [raw raw raw raw])}
+        native-score (replay/score cap-forecast raw native)
+        agy-score (replay/score cap-forecast raw fractional)
+        unknown-score (replay/score cap-forecast raw)]
+    (is (true? (:target-capped? native-score)))
+    (is (replay/capped-meter? raw {:kind :native-integer :unit-pct 1.0}))
+    (is (false? (:target-capped? agy-score)))
+    (is (= 0.0 (:brier native-score)))
+    (is (= 1.0 (:brier agy-score) (:brier unknown-score)))
+    (is (= raw (:target-pct native-score) (:target-pct agy-score)))
+    (is (= (:crps native-score) (:crps agy-score)))
+    (is (= 1.0 (:p-cap (replay/score near-forecast 100.0 native))))
+    (is (= 0.0 (:p-cap (replay/score near-forecast 100.0 fractional)))))
+  (is (= 1.0 (:brier (replay/score {:draws (double-array [100 100])} 99.999999999
+                                  {:kind :cumulative-floor :unit-pct 1.0}))))
+  (is (false? (replay/capped-meter? 99.999999999 {:kind :fractional-exact}))))
+
+(deftest native-case-cap-selection-keeps-raw-target-and-genuine-fractional-tail
+  (let [raw-native 99.99999999999999
+        native-observations (fn [& args]
+                              (assoc (apply observations args) :measurement
+                                     {:kind :native-integer :unit-pct 1.0 :representation-tolerance 1e-9}))
+        native (replay/native-cases native-observations
+                                    {["codex" :seven-day] [[1 10.0 604800] [100000 raw-native 604800]
+                                                           [200000 raw-native 604800]]}
+                                    :min-train-windows 0)
+        agy (replay/native-cases observations
+                                 {["agy" :seven-day] [[1 10.0 604800] [100000 99.999999999 604800]
+                                                      [200000 99.999999999 604800]]}
+                                 :min-train-windows 0)]
+    (is (every? #(= 100000 (:target-ts %)) (:cases native)))
+    (is (every? :capped-terminal? (:cases native)))
+    (is (every? #(= raw-native (:target-pct %)) (:cases native)))
+    (is (every? #(= 200000 (:target-ts %)) (:cases agy)))
+    (is (not-any? :capped-terminal? (:cases agy)))
+    (is (some #(> (:origin %) 100000) (:cases agy)))))

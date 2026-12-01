@@ -27,6 +27,14 @@ exact-allocation fixtures. The separate Stan candidate uses continuous AR(1)
 pace: conditional emission parity does not imply identical marginal likelihoods
 between continuous and finite-grid models.
 
+`cch.usage-interval-cache` keys data-only calculations by immutable source cursor,
+strict visible prefix, model/profile/parameter versions and explicit data bounds.
+Late corrections and sliding lookbacks invalidate their entries. Old asynchronous
+completions stay under their own keys. Cached values must retain their accepted
+raw-reading anchor; a thinned or newer live sample cannot be substituted for it.
+The owner supplies a cursor that changes for every source mutation. Capacity
+bounds the entry count, not the byte size of caller-supplied values.
+
 AGY's cumulative-floor candidate differences floored cumulative levels rather
 than independently rounding increments. Its fixed-phase forecast requires the
 explicit `:fixed-phase-experimental` option and is provisional. It is not a
@@ -36,6 +44,12 @@ raw fractional increments. Its burst-frequency parameter has a different meaning
 from native R8's NB shape parameter. The atom-aware convolution implementation
 is a reference quadrature with explicit numerical limits, not a certified bound
 for arbitrary extreme mixtures.
+
+`usage_continuous_scalar.stan` and `cch.usage-stan-continuous` provide a separate
+scalar mixed-measure proof with CP-specific priors. Shared on/off state within a
+block, raw fractional densities, zero atoms and cap survival are tested together
+with gradients. Its groups have independent pace; it is not a multiblock AR(1)
+AGY posterior fitter and does not reuse the native count hierarchy.
 
 `cch.usage-interval-profile` is a separate Poisson working model for shared daily
 harmonics and cell scales. It fits interval totals without assigning them to an
@@ -78,7 +92,13 @@ clj -Sdeps '{:aliases {:interval {:extra-paths ["bench" "bench/test"]}}}' \
          (quote cch.usage-interval-inputs-test)
          (quote cch.usage-continuous-test)
          (quote cch.usage-stan-interval-test)
-         (quote cch.usage-interval-profile-test))
+         (quote cch.usage-interval-profile-test)
+         (quote cch.usage-stan-continuous-test)
+         (quote cch.usage-interval-cache-test)
+         (quote cch.usage-continuous-buckets-test)
+         (quote cch.usage-continuous-filter-test)
+         (quote cch.usage-continuous-prediction-test)
+         (quote cch.usage-continuous-product-filter-test))
 (let [r (clojure.test/run-tests
           (quote cch.usage-intervals-test)
           (quote cch.usage-coverage-test)
@@ -86,7 +106,13 @@ clj -Sdeps '{:aliases {:interval {:extra-paths ["bench" "bench/test"]}}}' \
           (quote cch.usage-interval-inputs-test)
           (quote cch.usage-continuous-test)
           (quote cch.usage-stan-interval-test)
-          (quote cch.usage-interval-profile-test))]
+          (quote cch.usage-interval-profile-test)
+          (quote cch.usage-stan-continuous-test)
+          (quote cch.usage-interval-cache-test)
+          (quote cch.usage-continuous-buckets-test)
+          (quote cch.usage-continuous-filter-test)
+          (quote cch.usage-continuous-prediction-test)
+          (quote cch.usage-continuous-product-filter-test))]
   (shutdown-agents)
   (System/exit (if (pos? (+ (:fail r) (:error r))) 1 0)))'
 ```
@@ -97,8 +123,11 @@ resource with CmdStan, then run:
 
 ```sh
 uv run bench/check_usage_continuous.py /tmp/continuous-fixtures.json
+uv run bench/check_usage_continuous_moments.py /tmp/continuous-moments.json
 uv run bench/check_usage_stan_interval.py \
   --model /tmp/usage_interval --fixtures /tmp/interval-fixtures.json
+uv run bench/check_usage_stan_continuous.py \
+  --model /tmp/usage_continuous_scalar --fixtures /tmp/continuous-stan-fixtures.json
 ```
 
 Only synthetic fixtures belong in the repository. Native snapshots, source

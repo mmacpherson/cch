@@ -97,7 +97,7 @@ functions {
     return state[, count + 1];
   }
 
-  real cell_loglik(int first_observation, int n_observations,
+  vector cell_filter(int first_observation, int n_observations,
                    array[] int observed_count, array[] int censored,
                    array[] int end_block, array[] int branch_ptr,
                    vector branch_weight, array[] int piece_ptr,
@@ -125,7 +125,21 @@ functions {
         last_block = end_block[i];
       }
     }
-    return total_lp;
+    return [total_lp, posterior[1], posterior[2]]';
+  }
+
+  real cell_loglik(int first_observation, int n_observations,
+                   array[] int observed_count, array[] int censored,
+                   array[] int end_block, array[] int branch_ptr,
+                   vector branch_weight, array[] int piece_ptr,
+                   array[] int piece_block, array[] int hour_ptr,
+                   array[] int hbin, vector live, vector prof,
+                   vector log_pace, real log_c, real kappa, real pi_on) {
+    vector[3] result = cell_filter(first_observation, n_observations,
+        observed_count, censored, end_block, branch_ptr, branch_weight,
+        piece_ptr, piece_block, hour_ptr, hbin, live, prof, log_pace,
+        log_c, kappa, pi_on);
+    return result[1];
   }
 }
 data {
@@ -208,4 +222,23 @@ model {
   }
   for (c in 1:C) z_cell[c] ~ std_normal();
   if (likelihood_enabled) target += sum(interval_log_lik);
+}
+
+generated quantities {
+  // Conditional on this sampled continuous pace path. These are the
+  // last EMITTED block's states: a reading at a block boundary still
+  // needs exactly one AR1/on transition before future exposure.
+  vector[C] last_log_pace;
+  vector<lower=0, upper=1>[C] last_on_probability;
+  array[C] int last_observed_block;
+  for (c in 1:C) {
+    vector[3] result = cell_filter(cell_obs_start[c], cell_obs_len[c],
+        observed_count, censored, end_block, branch_ptr, branch_weight,
+        piece_ptr, piece_block, hour_ptr, hbin, live, prof, log_pace,
+        theta[c][1], exp(theta[c][2]), inv_logit(theta[c][3]));
+    int last_observation = cell_obs_start[c] + cell_obs_len[c] - 1;
+    last_observed_block[c] = end_block[last_observation];
+    last_log_pace[c] = log_pace[last_observed_block[c]];
+    last_on_probability[c] = exp(result[3]);
+  }
 }

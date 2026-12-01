@@ -12,9 +12,10 @@
 (deftest missing-hours-never-enter-profile-exposure
   (let [p (profile/prepare {cell {:intervals [(iv t0 (+ t0 3600) 0)
                                              (iv (+ t0 10800) (+ t0 14400) 1)]}} utc)
-        {:keys [zero-exposure observations]} (first p)]
+        {:keys [zero-exposure bin-exposure bin-usage]} (first p)]
     (is (= 1.0 (reduce + zero-exposure)))
-    (is (= 1.0 (reduce + (get-in observations [0 :branches 0 :exposure]))))
+    (is (= 1.0 (reduce + bin-exposure)))
+    (is (= 1.0 (aget ^doubles bin-usage 3)))
     (is (= 1.0 (aget ^doubles zero-exposure 0)))
     (is (= 0.0 (aget ^doubles zero-exposure 1)))))
 
@@ -30,6 +31,16 @@
         hours (get-in p [0 :observations 0 :branches 0 :exposure])]
     (is (= [1.0 1.0] (vec (take 2 hours))))
     (is (= 4 (get-in p [0 :observations 0 :count])))))
+
+(deftest same-bin-positive-compression-preserves-the-entire-likelihood
+  (let [events [(iv t0 (+ t0 900) 0) (iv (+ t0 900) (+ t0 1800) 1) (iv (+ t0 1800) (+ t0 3600) 3)]
+        p (profile/prepare {cell {:intervals events}} utc)
+        shape (profile/profile [0.7 -0.2]) c 2.3
+        expected (reduce + (for [{:keys [t0 t1 count]} events]
+                             (profile/poisson-logprob count :exact (* c (first shape) (/ (- t1 t0) 3600.0)))))]
+    (is (empty? (:observations (first p))))
+    (is (= 4.0 (aget ^doubles (:bin-usage (first p)) 0)))
+    (is (< (Math/abs (- expected (profile/log-likelihood p shape {cell c}))) 1e-12))))
 
 (deftest poisson-cap-survival-is-stable-and-matches-complement
   (let [mu 2.0 threshold 3

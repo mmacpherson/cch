@@ -82,12 +82,23 @@
   (cond (neg? seconds) :after-advertised-reset (<= seconds 900) :up-to-15m
         (<= seconds 7200) :15m-to-2h (<= seconds 86400) :2-to-24h :else :over-24h))
 
-(defn- terminal-reading [readings]
-  (or (first (filter #(>= (:pct %) 100.0) readings)) (last readings)))
+(def ^:private native-cap-predicate
+  (delay (requiring-resolve 'cch.usage-intervals/capped?)))
 
-(defn- window-origins [readings step]
+(defn capped-meter?
+  "Share the native model's representation policy without eagerly importing
+  the experimental candidate. Fractional and unknown laws stay strictly raw."
+  [pct measurement]
+  (if (= :native-integer (:kind measurement))
+    (@native-cap-predicate measurement pct)
+    (>= pct 100.0)))
+
+(defn- terminal-reading [readings measurement]
+  (or (first (filter #(capped-meter? (:pct %) measurement) readings)) (last readings)))
+
+(defn- window-origins [readings step measurement]
   (range (* step (inc (long (Math/floor (/ (:ts (first readings)) step)))))
-         (:ts (terminal-reading readings)) step))
+         (:ts (terminal-reading readings measurement)) step))
 
 (defn native-cases
   "Terminal native-reading endpoints with a fixed origin grid. Full data chooses
@@ -121,14 +132,14 @@
                           (update :excluded into
                                   (for [[reset readings] skipped]
                                     {:cell cell :reset reset :reason :pilot-window-budget
-                                     :origin-count (count (window-origins readings step-secs))})))
+                                     :origin-count (count (window-origins readings step-secs (:measurement (:data full))))})))
                   out (cond-> out (empty? groups)
                         (update :excluded conj {:cell cell :reason :no-accepted-readings :raw-readings (count rows)}))]
               (reduce
                 (fn [out [reset readings]]
-                  (let [terminal (terminal-reading readings)
+                  (let [terminal (terminal-reading readings (:measurement (:data full)))
                         start (- reset (:span-secs spec))
-                        all-origins (window-origins readings step-secs)
+                        all-origins (window-origins readings step-secs (:measurement (:data full)))
                         origins (if max-origins-per-window (take-last max-origins-per-window all-origins) all-origins)
                         omitted (- (count all-origins) (count origins))
                         out (cond-> out (pos? omitted)
@@ -145,8 +156,9 @@
                                 base-case {:cell cell :win [cell reset] :reset reset :start start
                                            :week (long (Math/floor (/ start 604800.0)))
                                            :origin origin :refit refit :target-ts (:ts terminal) :target-pct (:pct terminal)
+                                           :measurement (:measurement (:data full))
                                            :hours (/ (- origin start) 3600.0) :endpoint :terminal-native-reading
-                                           :capped-terminal? (>= (:pct terminal) 100.0)
+                                           :capped-terminal? (capped-meter? (:pct terminal) (:measurement (:data full)))
                                            :terminal-gap-secs (- reset (:ts terminal))
                                            :near-reset? (<= 0 (- reset (:ts terminal)) near-reset-secs)
                                            :horizon-stratum (horizon-stratum (- (:ts terminal) origin))
@@ -154,7 +166,7 @@
                                 reason (cond
                                          (nil? current) :no-known-reading
                                          (> (Math/abs (- (:reset current) reset)) (:cluster-secs spec)) :other-counter-at-origin
-                                         (>= (:pct current) 100.0) :already-capped
+                                         (capped-meter? (:pct current) (:measurement available)) :already-capped
                                          (> (:ts terminal) (:reset current)) :target-after-origin-advertised-reset
                                          (< ntrain required) :insufficient-training)]
                             (if reason
@@ -180,18 +192,20 @@
   "Score raw observed percentages, with predictive meters capped at 100. No ±1%
   coverage widening or rounding of AGY outcomes. Four ULPs handle only floating
   boundary representation error. Returned draws are omitted."
-  [forecast y]
+  ([forecast y] (score forecast y nil))
+  ([forecast y measurement]
   (let [draws (double-array (sort (map #(min 100.0 (double %)) (:draws forecast))))
         n (alength draws)]
     (when (or (zero? n) (not (every? #(Double/isFinite (double %)) draws)))
       (throw (ex-info "Forecast has no finite draws" {:reason :invalid-forecast})))
     (let [q #(num/quantile draws %) median (q 0.5)
-          p-cap (/ (double (count (filter #(>= % 100.0) draws))) n)
-          cap (if (>= y 100.0) 1.0 0.0)]
+          p-cap (/ (double (count (filter #(capped-meter? % measurement) draws))) n)
+          cap (if (capped-meter? y measurement) 1.0 0.0)]
       {:crps (model/crps draws y 100.0) :mae (Math/abs (- median y))
        :cov50 (if (covered? (q 0.25) y (q 0.75)) 1.0 0.0)
        :cov90 (if (covered? (q 0.05) y (q 0.95)) 1.0 0.0)
-       :brier (Math/pow (- p-cap cap) 2) :p-cap p-cap :target-pct y})))
+       :brier (Math/pow (- p-cap cap) 2) :p-cap p-cap :target-pct y
+       :target-capped? (pos? cap)}))))
 
 (defn- fit-convergence [diagnostics]
   (cond
@@ -280,7 +294,7 @@
                                       arm-seed (forecast-seed seed arm id)
                                       started (System/nanoTime)
                                       result (predict (:params fitted) context arm-seed n)]
-                                  (assoc (score result target-pct) :status :ok :seed arm-seed
+                                  (assoc (score result target-pct (or (:measurement case) (get-in context [:origin-data :measurement]))) :status :ok :seed arm-seed
                                          :fit-ms (:fit-ms fitted) :fit-diagnostics (:diagnostics (:params fitted))
                                          :fit-convergence (fit-convergence (:diagnostics (:params fitted)))
                                          :forecast-ms (/ (- (System/nanoTime) started) 1e6)
@@ -347,13 +361,13 @@
                   (let [started (System/nanoTime)
                         data (observations agent rows (model/specs window-key))
                         terminals (for [[reset rs] (group-by :reset (:readings data))
-                                        :let [r (or (first (filter #(>= (:pct %) 100.0) rs)) (last rs))]]
+                                        :let [r (terminal-reading rs (:measurement data))]]
                                     {:reset reset :ts (:ts r) :pct (:pct r)})]
                     {:raw-readings (count rows) :accepted-readings (count (:readings data))
                      :intervals (count (:intervals data)) :windows (count terminals)
                      :measurement (:measurement data) :diagnostics (:diagnostics data)
                      :fractional-readings (count (filter #(not (== (second %) (Math/rint (double (second %))))) rows))
-                     :capped-windows (count (filter #(>= (:pct %) 100.0) terminals))
+                     :capped-windows (count (filter #(capped-meter? (:pct %) (:measurement data)) terminals))
                      :terminal-gap-counts (frequencies (map #(terminal-gap-stratum (- (:reset %) (:ts %))) terminals))
                      :observation-ms (/ (- (System/nanoTime) started) 1e6)})
                   (catch Exception error {:raw-readings (count rows) :status :unsupported

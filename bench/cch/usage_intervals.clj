@@ -23,6 +23,26 @@
   This repairs values such as 28.999999999999996, not fractional meter data."
   1e-9)
 
+(defn resolved-native-level
+  "Repair only binary representation noise around an integer percentage.
+  Shared by native counter increments and zero/cap classification."
+  [pct]
+  (let [nearest (Math/rint (double pct))]
+    (when-not (and (Double/isFinite (double pct))
+                   (<= (Math/abs (- (double pct) nearest)) native-representation-tolerance))
+      (throw (ex-info "Native integer meter reported a fractional percentage"
+                      {:pct pct :tolerance native-representation-tolerance})))
+    (long nearest)))
+
+(defn capped?
+  "Measurement-aware cap event, preserving the raw value for scoring/UI.
+  Native binary representations within the declared integer tolerance resolve
+  to their integer level. Genuine AGY fractions are compared without repair."
+  [measurement pct]
+  (if (= :native-integer (:kind measurement))
+    (>= (resolved-native-level pct) 100)
+    (>= pct 100.0)))
+
 (defn observations
   "Contract v1 from raw [[seconds pct reset] ...] available at an origin.
   Fractions of seconds are retained. No future readings may be passed.
@@ -36,29 +56,32 @@
   last old reading and its first reading. Those are modeling assumptions,
   recorded in provenance and requiring replay/sensitivity validation."
   [agent readings {:keys [span-secs cluster-secs]}]
-  (let [canon (canonical-resets readings cluster-secs)
-        grouped (group-by #(canon (nth % 2)) readings)
-        active (set (for [[r xs] grouped :when (some #(pos? (second %)) xs)] r))
-        rows (->> readings
-                  (map (fn [[ts p r]] [ts (double p) (canon r)]))
-                  (filter (fn [[ts _ r]] (and (active r) (<= (- r span-secs) ts) (< ts r))))
-                  (reduce (fn [m [ts p r]] (update m [ts r] (fnil max 0.0) p)) {})
-                  (map (fn [[[ts r] p]] [ts p r]))
-                  (sort-by (juxt first #(nth % 2))))
-        coarsened? (= "agy" agent)
+  (let [coarsened? (= "agy" agent)
         level (fn [p]
-                (let [nearest (Math/rint (double p))]
-                  (when (and (not coarsened?) (> (Math/abs (- (double p) nearest)) native-representation-tolerance))
-                    (throw (ex-info "Native integer meter reported a fractional percentage"
-                                    {:agent agent :pct p :tolerance native-representation-tolerance})))
-                  (long (if coarsened? (Math/floor (double p)) nearest))))]
+                (if coarsened? (long (Math/floor (double p))) (resolved-native-level p)))
+        state-pct (fn [p] (if coarsened? p (level p)))
+        canon (canonical-resets readings cluster-secs)
+        grouped (group-by #(canon (nth % 2)) readings)
+        active (set (for [[r xs] grouped :when (some #(pos? (state-pct (second %))) xs)] r))
+        row-index (reduce (fn [index [ts p raw-reset]]
+                            (let [r (canon raw-reset) k [ts r]]
+                              (cond
+                                (not (active r)) (update index :uninitialized-readings inc)
+                                (< ts (- r span-secs)) (update index :before-nominal-start inc)
+                                (>= ts r) (update index :at-or-after-reset inc)
+                                :else (cond-> (update-in index [:rows k] (fnil max 0.0) (double p))
+                                        (contains? (:rows index) k) (update :duplicate-timestamp-reset inc)))))
+                          {:rows {} :before-nominal-start 0 :at-or-after-reset 0
+                           :duplicate-timestamp-reset 0 :uninitialized-readings 0} readings)
+        rows (->> (:rows row-index) (map (fn [[[ts r] p]] [ts p r])) (sort-by (juxt first #(nth % 2))))]
     (loop [[[ts pct reset] & more] rows prev nil out [] accepted []
-           diagnostics {:stale 0 :zero-anchors 0 :uncertain-starts 0 :native-representation-adjustments 0
-                        :uninitialized-readings (count (remove #(active (canon (nth % 2))) readings))}]
+           diagnostics (merge (dissoc row-index :rows)
+                              {:input (count readings) :stale 0 :zero-anchors 0 :uncertain-starts 0
+                               :native-representation-adjustments 0})]
       (if (nil? ts)
         {:version 1 :measurement (cond-> {:kind (if coarsened? :cumulative-floor :native-integer) :unit-pct 1.0}
                                   (not coarsened?) (assoc :representation-tolerance native-representation-tolerance))
-         :readings accepted :intervals out :diagnostics diagnostics}
+         :readings accepted :intervals out :diagnostics (assoc diagnostics :accepted (count accepted))}
         (let [same? (= reset (:reset prev))
               stale? (or (and prev (< reset (:reset prev)))
                          (and same? (if coarsened? (< pct (:pct prev)) (< (level pct) (:level prev)))))]
@@ -66,7 +89,7 @@
             (recur more prev out accepted (update diagnostics :stale inc))
             (let [nominal (- reset span-secs)
                   overlap? (and prev (not same?) (< nominal (:ts prev)))
-                  zero-anchor? (and overlap? (zero? pct))
+                  zero-anchor? (and overlap? (zero? (state-pct pct)))
                   start (if same? (:ts prev) (if overlap? (:ts prev) nominal))
                   start-pct (if same? (:pct prev) 0.0)
                   count (- (level pct) (level start-pct))
@@ -76,10 +99,10 @@
                                 :start-prior :uniform})
                   reading (cond-> {:ts ts :pct pct :level (level pct) :reset reset}
                             zero-anchor? (assoc :baseline :zero-anchor :provenance provenance))
-                  interval (when (and (not zero-anchor?) (< start-pct 100.0)
+                  interval (when (and (not zero-anchor?) (< (state-pct start-pct) 100.0)
                                       (or (< start ts) (pos? count)))
                              (cond-> {:t0 start :t1 ts :count count
-                                      :censor (if (>= pct 100.0) :at-least :exact)
+                                      :censor (if (>= (state-pct pct) 100.0) :at-least :exact)
                                       :raw-start-pct start-pct :raw-end-pct pct
                                       :known ts :reset reset
                                       :baseline (cond same? :reading overlap? :uncertain-reset :else :nominal-start)}
@@ -159,7 +182,7 @@
   spanning blocks need count augmentation. Unobserved spans only transition.
   The profile is held fixed during this compiled likelihood's optimization."
   [observation-data prof zone spec & {:keys [quadrature-order since] :or {quadrature-order 5}}]
-  (loop [[iv & more] (cond->> (:intervals observation-data) since (filter #(>= (:known %) since))) time nil events []]
+  (loop [[iv & more] (cond->> (:intervals observation-data) since (filter #(>= (:known %) since))) time nil events [] retained 0]
     (if (nil? iv)
       (let [last-reading (peek (:readings observation-data))
             last-time (or (:ts last-reading) time)
@@ -168,7 +191,7 @@
         {:version 1 :measurement (:measurement observation-data)
          :events (cond-> events (seq tail) (conj {:type :advance :steps (count tail)}))
          :time last-time :last-reading last-reading
-         :n-observations (count (:intervals observation-data))})
+         :n-input-observations (count (:intervals observation-data)) :n-observations retained})
       (let [{:keys [t0 t1 count censor start-range]} iv]
         (when-not (and (< t0 t1) (integer? count) (<= 0 count 100))
           (throw (ex-info "Invalid count/exposure constraint" {:observation iv})))
@@ -185,7 +208,7 @@
                        (zero? count) (reduce #(append-block %1 %2 0) events pieces)
                        (= 1 (clojure.core/count pieces)) (append-block events (first pieces) count)
                        :else (conj events {:type :interval :pieces pieces :count count :censor censor}))]
-          (recur more t1 events))))))
+          (recur more t1 events (inc retained)))))))
 
 (defn- context [{:keys [c kappa pi s h] :as params}]
   (let [phi (Math/pow 2.0 (/ -1.0 h))
@@ -418,6 +441,7 @@
   [params prof zone spec prepared now end exact-live-pct
    & {:keys [n seed path? coarse-phase-policy] :or {n 3000 seed 1 path? true}}]
   (let [coarsened? (= :cumulative-floor (get-in prepared [:measurement :kind]))
+        already-capped? (capped? (:measurement prepared) exact-live-pct)
         _ (when (and coarsened? (not= :fixed-phase-experimental coarse-phase-policy))
             (throw (ex-info "Coarsened AGY counts need an explicit experimental phase policy; use the continuous arm for full-precision inference"
                             {:measurement (:measurement prepared)})))
@@ -446,13 +470,13 @@
             q (java.util.Arrays/binarySearch cdf draw)
             q (min (dec (* 2 g)) (if (neg? q) (- (inc q)) q))
             u (+ (aget ^doubles base/drift-grid (mod q g)) (* 0.05 (- (.nextDouble rng) 0.5)))]
-        (loop [j 0 previous-block 0 u u on? (>= q g) value (double exact-live-pct)]
+        (loop [j 0 previous-block 0 u u on? (>= q g) value (if already-capped? 100.0 (double exact-live-pct))]
           (when (< j k)
             (let [[_ mass block] (nth pieces j)
                   new-block? (not= block previous-block)
                   u (if new-block? (+ (* phi u) (* innov (.nextGaussian rng))) u)
                   on? (if new-block? (< (.nextDouble rng) pi) on?)
-                  use (if (and (< exact-live-pct 100.0) on? (pos? mass))
+                  use (if (and (not already-capped?) on? (pos? mass))
                         (double (num/poisson-sample rng (num/gamma-sample rng (* kappa mass) (/ kappa (* c-on (Math/exp u))))))
                         0.0)
                   value (+ value use)]
