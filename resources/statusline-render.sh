@@ -44,6 +44,12 @@ fi
 
 # --- Model ---
 model=$(echo "$input" | jq -r '.model.display_name // .model.id // empty')
+if [ "$agent" = claude-code ]; then
+    effort=$(printf '%s' "$input" | jq -r '.effort.level // empty')
+    if [ -n "$effort" ]; then
+        model="$model ($effort)"
+    fi
+fi
 
 # --- Context window ---
 ctx_pct=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
