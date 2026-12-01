@@ -219,6 +219,10 @@
    (str "ALTER TABLE " (table (schema-name schema) "sessions")
         " ADD CONSTRAINT sessions_agent_check CHECK (agent IN ('claude','codex','agy'))")])
 
+(defn migration-13-statements [schema]
+  [(str "ALTER TABLE " (table (schema-name schema) "messages")
+        " ADD COLUMN IF NOT EXISTS accepted_order BIGSERIAL NOT NULL")])
+
 (defn- rows [connectable statement]
   (jdbc/execute! connectable statement
                  {:builder-fn rs/as-unqualified-lower-maps}))
@@ -287,7 +291,11 @@
         (when-not (contains? applied 12)
           (doseq [statement (migration-12-statements schema)]
             (jdbc/execute! tx [statement]))
-          (jdbc/execute! tx [(str "INSERT INTO " migrations " (version) VALUES (12)")]))))
+          (jdbc/execute! tx [(str "INSERT INTO " migrations " (version) VALUES (12)")]))
+        (when-not (contains? applied 13)
+          (doseq [statement (migration-13-statements schema)]
+            (jdbc/execute! tx [statement]))
+          (jdbc/execute! tx [(str "INSERT INTO " migrations " (version) VALUES (13)")]))))
     true))
 
 (defn datasource
@@ -662,7 +670,7 @@
                                                    " FROM " messages
                                                    " WHERE target_runner=?"
                                                    " AND status IN ('queued','in-flight','awaiting-replay')"
-                                                   " ORDER BY target_route,created_at,message_id")
+                                                   " ORDER BY target_route,accepted_order,created_at,message_id")
                                               runner-id]))
                         candidates
                         (if (empty? heads)
@@ -673,7 +681,7 @@
                                          " WHERE message_id = ANY(?)"
                                          " AND status IN ('queued','in-flight')"
                                          " AND next_attempt_at<=? AND attempts<?"
-                                         " ORDER BY created_at,message_id FOR UPDATE SKIP LOCKED LIMIT 100")
+                                         " ORDER BY accepted_order,created_at,message_id FOR UPDATE SKIP LOCKED LIMIT 100")
                                     (into-array String heads) (timestamp timestamp-value)
                                     (get-in broker [:options :max-attempts])]))
                         [present missing]

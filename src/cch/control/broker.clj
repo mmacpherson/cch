@@ -63,6 +63,7 @@
                     :routes {}
                     :aliases {}
                     :messages {}
+                    :next-message-order 0
                     :usage-observations (sorted-map)
                     :usage-event-cursors {}
                     :next-usage-cursor 0
@@ -336,10 +337,12 @@
   "Keep only the earliest message for each target route, in delivery order.
   Delivery to one target is strictly sequential: a later message is never
   leased while an earlier one to the same target is still undelivered, so a
-  transient failure cannot let it overtake."
+  transient failure cannot let it overtake. Uses monotonic broker acceptance
+  order so same-millisecond clock ties never reverse enqueue order."
   [messages]
   (->> messages
-       (sort-by (juxt :created-at :message-id))
+       (sort-by (fn [{:keys [accepted-order created-at message-id]}]
+                  [(or accepted-order Long/MAX_VALUE) created-at message-id]))
        (reduce (fn [[seen kept] message]
                  (if (contains? seen (:target message))
                    [seen kept]
@@ -378,7 +381,9 @@
              :status "duplicate" :original-status (:status prior)}
             (throw (ex-info "message_id was already used with different content or routing"
                             {:type :message-id-conflict :message-id message-id})))
-          (let [envelope (cond-> {:message-id message-id
+          (let [order (inc (get state :next-message-order 0))
+                envelope (cond-> {:message-id message-id
+                                  :accepted-order order
                                   :source source
                                   :source-runner source-runner
                                   :target target
@@ -392,7 +397,10 @@
                                   :expires-at (+ timestamp ttl-ms)}
                            seq (assoc :seq seq)
                            in-reply-to (assoc :in-reply-to in-reply-to))]
-            (reset! (:state broker) (assoc-in state [:messages message-id] envelope))
+            (reset! (:state broker)
+                    (-> state
+                        (assoc :next-message-order order)
+                        (assoc-in [:messages message-id] envelope)))
             {:message-id message-id :source source :target target
              :transport "broker-memory" :status "queued"}))))))
 

@@ -507,3 +507,29 @@
       (is (not (contains? (by-id bad) :auto-name)) "malformed values are dropped")
       (is (not (contains? (by-id bad) :summary)))
       (is (some? (by-id bad)) "and the session is still present"))))
+
+(deftest same-millisecond-enqueues-preserve-acceptance-order
+  ;; Regression for claude-code-hooks-2ri: when two messages are enqueued to
+  ;; the same target at the same millisecond and the second has a lexicographically
+  ;; smaller message-id ("a-msg" < "z-msg"), delivery must still lease "z-msg" first.
+  (let [clock (atom 1700000000000)
+        b (broker/new-broker runner-tokens {:now-fn #(deref clock)})
+        src "codex:00000000-0000-0000-0000-00000000000a"
+        tgt "codex:00000000-0000-0000-0000-00000000000b"]
+    (register-pair! b)
+    (broker/enqueue! b {:runner-id "runner-a" :token "synthetic-token-a"
+                        :source src :target tgt :message "first"
+                        :message-id "z-msg" :seq 1})
+    (broker/enqueue! b {:runner-id "runner-a" :token "synthetic-token-a"
+                        :source src :target tgt :message "second"
+                        :message-id "a-msg" :seq 2})
+    (let [first-poll (:messages (broker/poll! b {:runner-id "runner-b"
+                                                 :token "synthetic-token-b"}))]
+      (is (= ["z-msg"] (mapv :message-id first-poll)))
+      (is (= [1] (mapv :seq first-poll))))
+    (broker/ack! b {:runner-id "runner-b" :token "synthetic-token-b"
+                    :message-id "z-msg" :status "delivered"})
+    (let [second-poll (:messages (broker/poll! b {:runner-id "runner-b"
+                                                  :token "synthetic-token-b"}))]
+      (is (= ["a-msg"] (mapv :message-id second-poll)))
+      (is (= [2] (mapv :seq second-poll))))))

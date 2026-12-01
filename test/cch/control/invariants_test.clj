@@ -74,7 +74,8 @@
                            :sessions [(make-session "claude:target-1")
                                       (make-session "codex:target-2")]})
       (loop [[op & more] ops
-             known {}          ;; msg-id -> {:target :body}
+             known {}          ;; msg-id -> {:target :body :order}
+             next-order 0
              terminal {}       ;; msg-id -> terminal-status
              max-seen-att {}]  ;; msg-id -> max attempts observed
         (if-not op
@@ -110,12 +111,13 @@
                                                            :token "tok-b-secret"
                                                            :limit 10}))
                         targets (map :target leased)
-                        ;; Earliest non-terminal message per target must be the one leased
+                        ;; Earliest non-terminal message per target by independent enqueue order
                         non-term-by-target
-                        (->> (keys known)
-                             (map (fn [mid]
+                        (->> known
+                             (map (fn [[mid info]]
                                     (assoc (broker/message-status b "runner-a" "tok-a-secret" mid)
-                                           :message-id mid)))
+                                           :message-id mid
+                                           :order (:order info))))
                              (remove #(broker/terminal-status? (:status %)))
                              (group-by :target))]
                     (and
@@ -123,10 +125,10 @@
                       (= (count targets) (count (set targets)))
                       ;; Attempts bounded by max-attempts
                       (every? #(<= 1 (:attempts %) 3) leased)
-                      ;; Each leased message is the earliest undelivered on its target
+                      ;; Each leased message is the earliest undelivered by independent enqueue order
                       (every? (fn [{:keys [target message-id]}]
                                 (let [earliest (->> (get non-term-by-target target)
-                                                    (sort-by (juxt :created-at :message-id))
+                                                    (sort-by :order)
                                                     first)]
                                   (= message-id (:message-id earliest))))
                               leased)))
@@ -151,9 +153,11 @@
                   (do (swap! clock + a1) true))]
             (if-not step-ok
               false
-              (let [next-known (if (and (= kind :enqueue) (not (contains? known a1)))
-                                 (assoc known a1 {:target a2 :body a3})
+              (let [new-enqueue? (and (= kind :enqueue) (not (contains? known a1)))
+                    next-known (if new-enqueue?
+                                 (assoc known a1 {:target a2 :body a3 :order next-order})
                                  known)
+                    next-ord (if new-enqueue? (inc next-order) next-order)
                     ;; Check invariants across all known message statuses
                     statuses (into {}
                                    (for [mid (keys next-known)]
@@ -180,6 +184,7 @@
                   false
                   (recur more
                          next-known
+                         next-ord
                          (reduce-kv (fn [acc mid meta]
                                       (if (broker/terminal-status? (:status meta))
                                         (assoc acc mid (:status meta))
