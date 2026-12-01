@@ -111,40 +111,46 @@
   (dashboard live-stream clients) can push a card into their .event-list."
   [handler]
   (fn [input]
-    (let [result    (handler input)
-          extra     (event-payload/cap-extra
-                      (json/generate-string (diagnostic-payload input)))
-          ;; SQLite-column shape — matches cch.log/query-events output
-          ;; so the server's event-card renderer can consume either a
-          ;; freshly-logged row or a historical one without divergence.
-          pub-event {:id          nil
-                     :timestamp   (str (java.time.Instant/now))
-                     :agent       (or (:cch/agent input) "claude-code")
-                     :session_id  (:session_id input)
-                     :hook_name   (or (:cch/hook-name input)
-                                      (:hook_event_name input))
-                     :event_type  (or (:hook_event_name input) "PreToolUse")
-                     :tool_name   (:tool_name input)
-                     :file_path   (or (get-in input [:tool_input :file_path])
-                                      (get-in input [:tool_params :file_path]))
-                     :cwd         (:cwd input)
-                     :decision    (some-> (:decision result) name)
-                     :reason      (:reason result)
-                     :elapsed_ms  (:cch/elapsed-ms (meta result))
-                     :extra       extra}]
-      (log/log-event!
-        {:hook-name  (:hook_name pub-event)
-         :event-type (:event_type pub-event)
-         :tool-name  (:tool_name pub-event)
-         :file-path  (:file_path pub-event)
-         :cwd        (:cwd pub-event)
-         :session-id (:session_id pub-event)
-         :decision   (:decision result)
-         :reason     (:reason pub-event)
-         :elapsed-ms (:elapsed_ms pub-event)
-         :extra      extra
-         :agent      (:cch/agent input)})
-      (events/publish! pub-event)
+    (let [result (handler input)]
+      (try
+        (let [extra     (event-payload/cap-extra
+                          (json/generate-string (diagnostic-payload input)))
+              ;; SQLite-column shape — matches cch.log/query-events output
+              ;; so the server's event-card renderer can consume either a
+              ;; freshly-logged row or a historical one without divergence.
+              pub-event {:id          nil
+                         :timestamp   (str (java.time.Instant/now))
+                         :agent       (or (:cch/agent input) "claude-code")
+                         :session_id  (:session_id input)
+                         :hook_name   (or (:cch/hook-name input)
+                                          (:hook_event_name input))
+                         :event_type  (or (:hook_event_name input) "PreToolUse")
+                         :tool_name   (:tool_name input)
+                         :file_path   (or (get-in input [:tool_input :file_path])
+                                          (get-in input [:tool_params :file_path]))
+                         :cwd         (:cwd input)
+                         :decision    (some-> (:decision result) name)
+                         :reason      (:reason result)
+                         :elapsed_ms  (:cch/elapsed-ms (meta result))
+                         :extra       extra}]
+          (log/log-event!
+            {:hook-name  (:hook_name pub-event)
+             :event-type (:event_type pub-event)
+             :tool-name  (:tool_name pub-event)
+             :file-path  (:file_path pub-event)
+             :cwd        (:cwd pub-event)
+             :session-id (:session_id pub-event)
+             :decision   (:decision result)
+             :reason     (:reason pub-event)
+             :elapsed-ms (:elapsed_ms pub-event)
+             :extra      extra
+             :agent      (:cch/agent input)})
+          (events/publish! pub-event))
+        (catch Exception _
+          (try
+            (binding [*out* *err*]
+              (println "cch.middleware: diagnostic logging failed"))
+            (catch Exception _ nil))))
       (when (:decision result) result))))
 
 (def default-middleware

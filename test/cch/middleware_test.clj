@@ -181,3 +181,18 @@
       (is (= expected preview))
       (is (= preview (:prompt (json/parse-string roundtrip true))))
       (is (= prompt (:prompt input))))))
+
+(deftest diagnostic-failure-preserves-policy
+  (doseq [decision [:deny :ask]
+          failure [:encode :store :publish]]
+    (let [result {:decision decision :reason "policy"}
+          handler (mw/wrap-logging (constantly result))]
+      (with-redefs [json/generate-string (if (= failure :encode)
+                                          (fn [_] (throw (ex-info "private" {})))
+                                          json/generate-string)
+                    cch.log/log-event! (if (= failure :store)
+                                         (fn [_] (throw (ex-info "private" {})))
+                                         (constantly nil))
+                    events/publish! (fn [_] (when (= failure :publish)
+                                             (throw (ex-info "private" {}))))]
+        (is (= result (handler {:tool_name "Edit"})))))))

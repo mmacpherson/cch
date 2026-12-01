@@ -746,3 +746,24 @@
       (is (.contains (get-in (post-hook "PreInvocation") [:injectSteps 0 :userMessage])
                      "Integration ping"))
       (is (= {} (post-hook "PreInvocation"))))))
+
+(deftest admin-mutations-reject-untrusted-browser-requests
+  (doseq [[method uri] [[:post "/hooks/toggle"] [:post "/api/config"] [:delete "/api/config"]]
+          headers [{"host" "127.0.0.1:8888" "origin" "https://untrusted.invalid"}
+                   {"host" "127.0.0.1:8888" "origin" "null"}
+                   {"host" "127.0.0.1:8888" "sec-fetch-site" "cross-site"}
+                   {"host" "127.0.0.1:8888" "sec-fetch-site" "same-site"}
+                   {"host" "rebound.invalid:8888"}
+                   {"host" "127.0.0.1:8888" "origin" "http://localhost:8888"}]]
+    (is (= 403 (:status (#'cch.server/route {} {} {:request-method method :uri uri :headers headers}))))))
+
+(deftest admin-origin-allows-local-ui-and-cli
+  (doseq [headers [{} {"host" "127.0.0.1:8888"}
+                   {"host" "localhost:8888" "origin" "http://localhost:8888" "sec-fetch-site" "same-origin"}
+                   {"host" "[::1]:8888" "origin" "http://[::1]:8888"}]]
+    (is (#'cch.server/admin-request-allowed? {:headers headers}))))
+
+(deftest unexpected-hook-failure-is-closed
+  (let [handler (fn [_] (throw (ex-info "private failure" {})))]
+    (is (= :deny (:decision (#'cch.server/run-hook
+                              {:name "test" :composed-var (atom handler)} {} "PreToolUse"))))))

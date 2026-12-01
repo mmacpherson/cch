@@ -101,6 +101,37 @@
                           "  file:    " file-path "\n"
                           "  pattern: " hit)})))))
 
+(defn- resolve-target
+  "Resolve symlinks, including dangling links and existing parent directories.
+  A bounded traversal rejects cycles; missing leaves retain their spelling."
+  [path]
+  (let [absolute (.toAbsolutePath (fs/path path))]
+    (loop [pending (seq absolute) resolved (.getRoot absolute) hops 0]
+      (when (> hops 40)
+        (throw (ex-info "Too many symbolic links" {})))
+      (if-let [part (first pending)]
+        (let [candidate (.resolve resolved ^java.nio.file.Path part)]
+          (if (java.nio.file.Files/isSymbolicLink candidate)
+            (let [target (java.nio.file.Files/readSymbolicLink candidate)
+                  target (if (.isAbsolute target) target (.resolve resolved target))
+                  target (.toAbsolutePath target)]
+              (recur (concat (seq target) (rest pending)) (.getRoot target) (inc hops)))
+            (recur (rest pending) (.normalize candidate) hops)))
+        (str resolved)))))
+
+(defn check-target
+  "Check the literal spelling and filesystem target, relative to event cwd.
+  Resolution errors fail closed; the pure glob matcher remains check-path."
+  [file-path cwd patterns]
+  (when file-path
+    (try
+      (let [path (fs/path file-path)
+            literal (str (if (.isAbsolute path) path (fs/path (or cwd ".") path)))]
+        (or (check-path literal patterns)
+            (check-path (resolve-target literal) patterns)))
+      (catch Exception _
+        {:decision :deny :reason "protect-files: cannot resolve target safely"}))))
+
 (defn effective-patterns
   "Merge built-in defaults with user-supplied extras.
   When :disable-defaults is truthy, returns only the extras."
@@ -126,4 +157,4 @@
       {:decision :deny
        :reason   (str "protect-files: malformed config at " config-path
                       " — refusing to load (fail closed)")}
-      (check-path file-path (effective-patterns (get-in cfg [:hooks :protect-files]))))))
+      (check-target file-path cwd (effective-patterns (get-in cfg [:hooks :protect-files]))))))

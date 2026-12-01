@@ -158,3 +158,29 @@
                     "malformed config"))))
           (finally
             (fs/delete-tree tmp-repo)))))))
+
+(deftest filesystem-targets-are-protected
+  (let [dir (fs/create-temp-dir {:prefix "cch-protect-target-"})]
+    (try
+      (let [secret (fs/path dir ".env")
+            secrets (fs/path dir "secrets")
+            alias (fs/path dir "ordinary.txt")
+            parent (fs/path dir "ordinary-dir")
+            broken (fs/path dir "broken.txt")]
+        (spit (str secret) "synthetic")
+        (fs/create-dirs secrets)
+        (fs/create-sym-link alias secret)
+        (fs/create-sym-link parent secrets)
+        (fs/create-sym-link broken (fs/path dir ".env.missing"))
+        (doseq [path [alias (fs/path parent "new.txt") broken
+                      (fs/path parent ".." ".env")]]
+          (is (= :deny (:decision (pf/check-target (str path) (str dir) pf/default-patterns)))))
+        (is (= :deny (:decision (pf/check-target "ordinary.txt" (str dir) pf/default-patterns))))
+        (is (nil? (pf/check-target "new.txt" (str dir) pf/default-patterns)))
+        (let [safe (fs/path dir "safe-link")]
+          (fs/create-sym-link safe (fs/path dir "new.txt"))
+          (is (nil? (pf/check-target (str safe) (str dir) pf/default-patterns))))
+        (let [cycle (fs/path dir "cycle")]
+          (fs/create-sym-link cycle cycle)
+          (is (= :deny (:decision (pf/check-target (str cycle) (str dir) pf/default-patterns))))))
+      (finally (fs/delete-tree dir)))))

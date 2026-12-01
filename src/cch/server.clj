@@ -574,7 +574,7 @@
       (binding [*out* *err*]
         (println (format "cch.server: hook '%s' on event '%s' threw: %s"
                          name event (.getMessage e))))
-      nil)))
+      {:decision :deny :reason "cch hook failed; refusing operation"})))
 
 (defn- applicable-hooks
   "Filter an event's candidate hooks down to those enabled in effective
@@ -1287,12 +1287,38 @@
                    "Cache-Control" "public, max-age=3600"}
          :body    (io/input-stream res)}))))
 
+(defn- admin-request-allowed?
+  "Reject browser mutations from other origins. Headerless CLI requests remain
+  supported; a supplied Host must name this local listener, never an arbitrary
+  DNS name (including one rebound to loopback)."
+  [req]
+  (let [headers (:headers req)
+        authority (get headers "host")
+        origin (get headers "origin")
+        site (get headers "sec-fetch-site")
+        local-authority? (fn [value]
+                           (and (string? value)
+                                (boolean (re-matches
+                                           #"(?i)(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?"
+                                           value))))]
+    (and (or (nil? authority) (local-authority? authority))
+         (or (nil? site) (contains? #{"same-origin" "none"} site))
+         (or (nil? origin)
+             (and (local-authority? authority)
+                  (= origin (str (name (or (:scheme req) :http)) "://" authority)))))))
+
 (defn- route
   "Top-level request router. Reads path + method; dispatches."
   [hooks event-idx req]
   (let [{:keys [request-method uri]} req
         [_ dispatch-event] (re-matches #"/dispatch/(.+)" uri)]
     (cond
+      (and (or (and (= request-method :post) (= uri "/hooks/toggle"))
+               (and (contains? #{:post :delete} request-method) (= uri "/api/config")))
+           (not (admin-request-allowed? req)))
+      {:status 403 :headers {"Content-Type" "text/plain"}
+       :body "Administrative request origin is invalid"}
+
       (and (= request-method :post) (= uri "/control/agy/inbox"))
       (if (= "agy" (mcp-http/resolve-caller (mcp-http/load-tokens) req))
         (try
