@@ -147,3 +147,20 @@
       (p/sh ["sqlite3" db
              "CREATE TABLE schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT);"])
       (is (= #{} (migrate/applied-ids db))))))
+
+(deftest failed-migration-rolls-back-ddl-and-is-not-recorded
+  (with-tmp-db
+    (fn [db]
+      (create-legacy-events-table! db)
+      (create-legacy-context-snapshots-table! db)
+      (migrate/apply-all! db)
+      (let [ds {:dbtype "sqlite" :dbname db}
+            failing-up (str "CREATE TABLE partial_should_rollback (id INTEGER PRIMARY KEY);"
+                            "INSERT INTO nonexistent_table(id) VALUES (1);")]
+        (is (thrown? java.sql.SQLException
+                     (migrate/apply-migration! ds "9999-failing-migration" failing-up)))
+        (is (not (contains? (migrate/applied-ids db) "9999-failing-migration"))
+            "failed migration must never be recorded in schema_migrations")
+        (let [tables (:out (p/sh ["sqlite3" db ".tables"]))]
+          (is (not (str/includes? tables "partial_should_rollback"))
+              "earlier DDL in a failed migration must roll back atomically"))))))
