@@ -13,8 +13,7 @@
   Repo scope format: 'repo:<abs-path>'. The absolute path must already
   be canonicalized by the caller (fs/canonicalize) so equality checks
   don't split hairs on symlinks."
-  (:require [babashka.process :as p]
-            [cch.db :as db]
+  (:require [cch.db :as db]
             [cch.log :as log]
             [cheshire.core :as json]
             [clojure.string :as str]
@@ -27,12 +26,6 @@
   [repo-root]
   (str "repo:" repo-root))
 
-(defn- escape [s]
-  (when s (str/replace (str s) "'" "''")))
-
-(defn- sql-lit [v]
-  (if (nil? v) "NULL" (str "'" (escape v) "'")))
-
 (defn upsert!
   "Insert or update a row for (hook-name, scope). Options is a Clojure
   map serialized to JSON. Synchronous; returns nil.
@@ -42,25 +35,24 @@
   [{:keys [hook-name scope enabled options]}]
   (let [path    (db/db-path)
         opts    (when options (json/generate-string options))
-        enabled (if enabled 1 0)
-        sql     (format
-                  "INSERT INTO hook_config (hook_name, scope, enabled, options) VALUES (%s, %s, %d, %s) ON CONFLICT(hook_name, scope) DO UPDATE SET enabled=excluded.enabled, options=excluded.options, updated_at=strftime('%%Y-%%m-%%dT%%H:%%M:%%f','now');"
-                  (sql-lit hook-name)
-                  (sql-lit scope)
-                  enabled
-                  (sql-lit opts))]
+        enabled (if enabled 1 0)]
     (log/ensure-db! path)
-    (p/sh ["sqlite3" path sql])
+    (db/execute!
+      [(str "INSERT INTO hook_config (hook_name, scope, enabled, options) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(hook_name, scope) DO UPDATE SET"
+            " enabled=excluded.enabled, options=excluded.options,"
+            " updated_at=strftime('%Y-%m-%dT%H:%M:%f','now')")
+       hook-name scope enabled opts])
     nil))
 
 (defn delete!
   "Remove a config row. No-op if not present."
   [hook-name scope]
-  (let [path (db/db-path)
-        sql  (format "DELETE FROM hook_config WHERE hook_name = %s AND scope = %s;"
-                     (sql-lit hook-name) (sql-lit scope))]
+  (let [path (db/db-path)]
     (log/ensure-db! path)
-    (p/sh ["sqlite3" path sql])
+    (db/execute!
+      ["DELETE FROM hook_config WHERE hook_name = ? AND scope = ?"
+       hook-name scope])
     nil))
 
 (defn- parse-row
@@ -79,26 +71,23 @@
 (defn list-all
   "All rows, ordered by hook then scope. Returns a seq of maps."
   []
-  (some->> (db/query (first (sql/format {:select cols :from [:hook-config]
-                                         :order-by [[:hook-name :asc] [:scope :asc]]}
-                                        {:inline true})))
+  (some->> (db/query (sql/format {:select cols :from [:hook-config]
+                                  :order-by [[:hook-name :asc] [:scope :asc]]}))
            (map parse-row)))
 
 (defn list-for-scope
   "Rows belonging to one scope."
   [scope]
-  (some->> (db/query (first (sql/format {:select cols :from [:hook-config]
-                                         :where [:= :scope scope]
-                                         :order-by [[:hook-name :asc]]}
-                                        {:inline true})))
+  (some->> (db/query (sql/format {:select cols :from [:hook-config]
+                                  :where [:= :scope scope]
+                                  :order-by [[:hook-name :asc]]}))
            (map parse-row)))
 
 (defn get-row
   "Look up a single row. Returns nil if absent."
   [hook-name scope]
-  (some-> (db/query (first (sql/format {:select cols :from [:hook-config]
-                                        :where [:and [:= :hook-name hook-name] [:= :scope scope]]
-                                        :limit 1}
-                                       {:inline true})))
+  (some-> (db/query (sql/format {:select cols :from [:hook-config]
+                                 :where [:and [:= :hook-name hook-name] [:= :scope scope]]
+                                 :limit 1}))
           first
           parse-row))

@@ -222,11 +222,20 @@
                                                   {:inline true})))))))
         (testing "since-only decision-counts emits INDEXED BY idx_events_timestamp"
           (let [captured (atom [])]
-            (with-redefs [db/query (fn [s] (swap! captured conj s) nil)]
+            (with-redefs [db/query (fn [q] (swap! captured conj (if (vector? q) (first q) q)) nil)]
               (stats/decision-counts :since "2026-01-02T00:00:00")
               (stats/decision-counts :since "2026-01-02T00:00:00" :hook "event-log"))
             (is (clojure.string/includes? (first @captured) "FROM events INDEXED BY idx_events_timestamp "))
-            (is (not (clojure.string/includes? (second @captured) "INDEXED BY"))))))
+            (is (not (clojure.string/includes? (second @captured) "INDEXED BY")))))
+        (testing "cch.db surfaces SQLExceptions instead of swallowing them, and returns nil on missing DB"
+          (is (thrown? java.sql.SQLException (db/query "SELECT * FROM nonexistent_table_xyz")))
+          (is (thrown? java.sql.SQLException (db/reduce-query conj [] "SELECT * FROM nonexistent_table_xyz")))
+          (is (= [{:n 4}] (db/query ["SELECT COUNT(*) AS n FROM events WHERE id > ?" 0])))
+          (let [missing (str tmp-dir "/does-not-exist.db")]
+            (with-redefs [db/db-path (constantly missing)]
+              (is (nil? (db/query "SELECT 1")))
+              (is (= :init (db/reduce-query conj :init "SELECT 1")))
+              (is (not (fs/exists? missing)) "reading a missing DB must not create an empty file")))))
       (finally
         (fs/delete-tree tmp-dir)))))
 

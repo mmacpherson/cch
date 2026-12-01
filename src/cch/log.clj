@@ -31,18 +31,32 @@
             [honey.sql :as sql]
             [next.jdbc :as jdbc]))
 
+(defn- sql-statements [schema-text]
+  (let [no-comments (->> (str/split-lines schema-text)
+                         (remove #(str/starts-with? (str/trim %) "--"))
+                         (str/join "\n"))]
+    (->> (str/split no-comments #";")
+         (map str/trim)
+         (remove str/blank?))))
+
 (defn ensure-db!
-  "Create the database directory if needed, apply the baseline schema,
-  then run any pending migrations from cch.migrate. Idempotent —
-  CREATE TABLE IF NOT EXISTS handles re-runs; cch.migrate/apply-all!
-  skips already-applied deltas."
+  "Create the database directory if needed, apply baseline tables from
+  schema.sql, run any pending migrations from cch.migrate, then ensure all
+  baseline indexes exist. Separating table creation from index creation allows
+  legacy DBs missing migrated columns (e.g. events.agent) to create newer
+  tables and apply column migrations before building indexes."
   [path]
   (let [dir (fs/parent path)]
     (when-not (fs/exists? dir)
       (fs/create-dirs dir))
-    (let [schema (slurp (io/resource "schema.sql"))]
-      (p/sh ["sqlite3" path schema]))
-    (migrate/apply-all! path)))
+    (let [ds (jdbc/get-datasource {:dbtype "sqlite" :dbname path})
+          stmts (sql-statements (slurp (io/resource "schema.sql")))
+          index? #(re-find #"(?i)^CREATE\s+(?:UNIQUE\s+)?INDEX\b" %)]
+      (doseq [stmt (remove index? stmts)]
+        (jdbc/execute! ds [stmt]))
+      (migrate/apply-all! path)
+      (doseq [stmt (filter index? stmts)]
+        (jdbc/execute! ds [stmt])))))
 
 (def ^:private ensured-paths
   "Set of DB paths we've already run ensure-db! against in this process.
@@ -254,9 +268,8 @@
   Done as a SQL DISTINCT — avoids pulling the full table into memory
   for the dashboard's Repo dropdown. Returns a seq of strings."
   []
-  (->> (db/query (first (sql/format {:select-distinct [:cwd] :from [:events]
-                                     :where [:!= :cwd nil]}
-                                    {:inline true})))
+  (->> (db/query (sql/format {:select-distinct [:cwd] :from [:events]
+                              :where [:!= :cwd nil]}))
        (keep :cwd)))
 
 (defn recent-sessions
@@ -293,7 +306,7 @@
              :group-by [:session-id]
              :order-by [[:timestamp :desc]]
              :limit    (int limit)}]
-      (db/query (first (sql/format q {:inline true}))))))
+      (db/query (sql/format q)))))
 
 (def ^:const max-listed-payload-chars
   "Longest stored payload query-events returns whole. A longer one is cut to
@@ -330,7 +343,7 @@
                         [:like :reason   (str "%" q "%")]
                         [:like :file-path (str "%" q "%")]
                         [:like :extra    (str "%" q "%")]]))]
-    (db/query (first (sql/format qry {:inline true})))))
+    (db/query (sql/format qry))))
 
 (def ^:const trace-max-chars
   "Most payload text one session trace holds in memory. Rows are slimmed

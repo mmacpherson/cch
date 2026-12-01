@@ -67,31 +67,46 @@
   "Symmetric counterpart to open-db!; also a no-op today."
   [])
 
+(defn- db-file-exists? []
+  (.exists (java.io.File. ^String (db-path))))
+
+(defn- normalize-sql [sql-or-params]
+  (if (vector? sql-or-params) sql-or-params [sql-or-params]))
+
+(defn execute!
+  "Execute a parameterized SQL statement (`[sql & params]` or raw SQL string)
+  against the local SQLite database. Surfaces SQLExceptions directly."
+  [sql-or-params]
+  (jdbc/execute! (jdbc/get-datasource (jdbc-spec))
+                 (normalize-sql sql-or-params)
+                 {:builder-fn rs/as-unqualified-maps}))
+
 (defn query
-  "Run a SQL query string and return rows as a vector of unqualified
-   keyword-keyed maps (matching the previous shell-out output shape so
-   callers don't change). Returns nil on empty results or when the DB
-   file is missing."
-  [sql]
-  (try
-    (let [rows (jdbc/execute! (jdbc/get-datasource (jdbc-spec)) [sql]
+  "Run a SQL query (either a raw SQL string or a parameterized `[sql & params]`
+  vector) and return rows as a vector of unqualified keyword-keyed maps.
+  Returns nil on empty results or when the DB file does not yet exist;
+  operational SQL/schema errors surface as SQLExceptions."
+  [sql-or-params]
+  (when (db-file-exists?)
+    (let [rows (jdbc/execute! (jdbc/get-datasource (jdbc-spec))
+                              (normalize-sql sql-or-params)
                               {:builder-fn rs/as-unqualified-maps})]
-      (when (seq rows) (vec rows)))
-    (catch java.sql.SQLException _ nil)))
+      (when (seq rows) (vec rows)))))
 
 (defn reduce-query
-  "Reduce `f` over the rows of a SQL query one at a time, without holding the
-  result set in memory. Rows are unqualified keyword-keyed maps, as `query`
-  returns. `f` may return `reduced` to stop reading early. Returns `init` when
-  the DB file is missing. Use for queries whose rows can be large."
-  [f init sql]
-  (try
+  "Reduce `f` over the rows of a SQL query (`sql` string or `[sql & params]`
+  vector) one at a time, without holding the result set in memory. Rows are
+  unqualified keyword-keyed maps, as `query` returns. `f` may return `reduced`
+  to stop reading early. Returns `init` when the DB file does not yet exist;
+  operational SQL/schema errors surface as SQLExceptions."
+  [f init sql-or-params]
+  (if-not (db-file-exists?)
+    init
     (let [ds (jdbc/get-datasource (jdbc-spec))
           opts {:builder-fn rs/as-unqualified-maps}]
       (reduce (fn [acc row] (f acc (rs/datafiable-row row ds opts)))
               init
-              (jdbc/plan ds [sql] opts)))
-    (catch java.sql.SQLException _ init)))
+              (jdbc/plan ds (normalize-sql sql-or-params) opts)))))
 
 (defn- unicode-prefix-upper-bound
   "Return the smallest valid Unicode string strictly greater than every valid

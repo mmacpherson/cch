@@ -22,10 +22,11 @@
             session    (update :where (fnil conj [:and]) [:= :session-id session])
             since      (update :where (fnil conj [:and]) [:> :timestamp since])
             cwd-prefix (update :where (fnil conj [:and]) (db/cwd-prefix-clause cwd-prefix)))
-        sql-str (cond-> (first (sql/format q {:inline true}))
-                  since-only? (str/replace-first "FROM events "
-                                                 "FROM events INDEXED BY idx_events_timestamp "))]
-    (->> (db/query sql-str)
+        sql-params (cond-> (sql/format q)
+                     since-only? (update 0 str/replace-first
+                                         "FROM events "
+                                         "FROM events INDEXED BY idx_events_timestamp "))]
+    (->> (db/query sql-params)
          (reduce (fn [m {:keys [decision n]}]
                    (assoc m (or decision :observe) n))
                  {}))))
