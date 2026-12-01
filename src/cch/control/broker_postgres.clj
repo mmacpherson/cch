@@ -220,8 +220,31 @@
         " ADD CONSTRAINT sessions_agent_check CHECK (agent IN ('claude','codex','agy'))")])
 
 (defn migration-13-statements [schema]
-  [(str "ALTER TABLE " (table (schema-name schema) "messages")
-        " ADD COLUMN IF NOT EXISTS accepted_order BIGSERIAL NOT NULL")])
+  (let [s (schema-name schema)
+        messages (table s "messages")
+        seq-name (table s "messages_accepted_order_seq")]
+    [(str "CREATE SEQUENCE IF NOT EXISTS " seq-name " AS bigint")
+     (str "ALTER TABLE " messages " ADD COLUMN IF NOT EXISTS accepted_order bigint")
+     ;; Backfill pre-existing rows in the exact prior logical delivery order
+     ;; (created_at, message_id) rather than physical heap order, so upgrading
+     ;; a populated broker cannot reorder pending deliveries.
+     (str "WITH ordered AS ("
+          "  SELECT message_id,"
+          "         ROW_NUMBER() OVER (ORDER BY created_at ASC, message_id ASC) AS ord"
+          "  FROM " messages
+          ") "
+          "UPDATE " messages " AS m"
+          " SET accepted_order = ordered.ord"
+          " FROM ordered"
+          " WHERE m.message_id = ordered.message_id"
+          "   AND m.accepted_order IS NULL")
+     (str "SELECT setval('" seq-name "',"
+          " COALESCE((SELECT MAX(accepted_order) FROM " messages "), 0) + 1,"
+          " false)")
+     (str "ALTER TABLE " messages
+          " ALTER COLUMN accepted_order SET DEFAULT nextval('" seq-name "'),"
+          " ALTER COLUMN accepted_order SET NOT NULL")
+     (str "ALTER SEQUENCE " seq-name " OWNED BY " messages ".accepted_order")]))
 
 (defn- rows [connectable statement]
   (jdbc/execute! connectable statement

@@ -4,12 +4,16 @@
   Output streams are drained concurrently on virtual threads. Unlike future-
   backed helpers, these joined threads do not keep one-shot cch JVMs alive for
   an executor keepalive period after the command has completed."
-  (:import [java.io ByteArrayOutputStream InputStream]
+  (:import [java.io ByteArrayOutputStream File InputStream]
            [java.lang ProcessHandle]
            [java.nio.charset StandardCharsets]
            [java.util.concurrent TimeUnit]))
 
 (def ^:const default-max-output-bytes (* 4 1024 1024))
+
+(def ^:private setsid-bin
+  (let [f (File. "/usr/bin/setsid")]
+    (when (.canExecute f) (.getPath f))))
 
 (defn- capture-stream! [^InputStream stream destination error ^long max-bytes]
   (try
@@ -27,9 +31,17 @@
     (catch Exception cause
       (reset! error cause))))
 
-(defn- kill-tree! [^Process process]
+(defn- kill-process-group! [pgid]
+  (when (and pgid (pos? pgid))
+    (try
+      (let [p (.start (ProcessBuilder. ^java.util.List ["kill" "-9" (str "-" pgid)]))]
+        (.waitFor p 200 TimeUnit/MILLISECONDS))
+      (catch Exception _ nil))))
+
+(defn- kill-tree! [^Process process pgid]
   (doseq [^ProcessHandle child (iterator-seq (.iterator (.descendants process)))]
     (.destroyForcibly child))
+  (kill-process-group! pgid)
   (.destroyForcibly process)
   (.waitFor process 500 TimeUnit/MILLISECONDS))
 
@@ -50,17 +62,21 @@
   Stdin is closed immediately, so a command that unexpectedly prompts reads
   EOF instead of waiting forever. With :timeout-ms, the total deadline covers
   both process exit and stdout/stderr stream completion (including grandchildren
-  that inherit pipes): on expiry the process tree is killed, streams are closed,
-  and an ex-info of type :subprocess-timeout is thrown. Captured stdout/stderr
-  are bounded by :max-output-bytes (default 4 MiB)."
+  that inherit pipes): on Linux, timed commands run in their own process group
+  via setsid so reparented grandchildren are also killed on expiry; streams are
+  closed, readers interrupted, and an ex-info of type :subprocess-timeout is
+  thrown. Captured stdout/stderr are bounded by :max-output-bytes (default 4 MiB)."
   ([argv] (run argv nil))
   ([argv {:keys [timeout-ms env max-output-bytes]
           :or {max-output-bytes default-max-output-bytes}}]
-   (let [builder (ProcessBuilder. ^java.util.List (vec argv))
+   (let [use-pgid? (boolean (and timeout-ms setsid-bin))
+         cmd (if use-pgid? (into [setsid-bin "--"] argv) (vec argv))
+         builder (ProcessBuilder. ^java.util.List cmd)
          _ (when env (.putAll (.environment builder) env))
          deadline-ns (when timeout-ms
                        (+ (System/nanoTime) (* (long timeout-ms) 1000000)))
          process (.start builder)
+         pgid (when use-pgid? (.pid process))
          out (atom "")
          err (atom "")
          stream-error (atom nil)
@@ -78,7 +94,7 @@
                             (join-within! out-thread deadline-ns)
                             (join-within! err-thread deadline-ns))]
      (when-not streams-done?
-       (kill-tree! process)
+       (kill-tree! process pgid)
        (try (.close (.getInputStream process)) (catch Exception _ nil))
        (try (.close (.getErrorStream process)) (catch Exception _ nil))
        (.interrupt out-thread)

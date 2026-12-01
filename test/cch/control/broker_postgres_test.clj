@@ -23,7 +23,16 @@
                               (postgres/migration-8-statements "cch_control")
                               (postgres/migration-9-statements "cch_control")
                               (postgres/migration-10-statements "cch_control")
-                              (postgres/migration-11-statements "cch_control")))]
+                              (postgres/migration-11-statements "cch_control")
+                              (postgres/migration-12-statements "cch_control")
+                              (postgres/migration-13-statements "cch_control")))]
+    (is (str/includes? ddl "accepted_order"))
+    (let [m13 (str/join "\n" (postgres/migration-13-statements "cch_control"))]
+      (is (str/includes? m13 "ROW_NUMBER() OVER (ORDER BY created_at ASC, message_id ASC)")
+          "migration 13 must backfill accepted_order in prior logical order")
+      (is (str/includes? m13 "setval('\"cch_control\".\"messages_accepted_order_seq\"'"))
+      (is (str/includes? m13 "SET DEFAULT nextval('\"cch_control\".\"messages_accepted_order_seq\"')"))
+      (is (str/includes? m13 "SET NOT NULL")))
     (is (str/includes? ddl "content_sha256"))
     (is (str/includes? ddl "lease_expires_at"))
     (is (str/includes? ddl "awaiting-replay"))
