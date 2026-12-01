@@ -4,6 +4,7 @@
   Each middleware wraps a handler: (fn [handler] (fn [input] result)).
   The chain is pre-composed at load time via comp for zero runtime cost."
   (:require [cch.events :as events]
+            [cch.event-payload :as event-payload]
             [cch.log :as log]
             [cheshire.core :as json]
             [clojure.walk :as walk]))
@@ -26,8 +27,8 @@
   "Tools whose response is the only surviving record of what happened.
 
   Command output cannot be reconstructed from the filesystem the way a
-  file body can, so it is kept whole regardless of length. Bash also
-  happens to be the cheapest per row — 2.2KB average across 311k rows."
+  file body can, so it bypasses the per-string response pruning. The total
+  persisted payload cap still applies. Bash averages 2.2KB per row."
   #{"Bash"})
 
 (defn truncate-long-strings
@@ -40,22 +41,37 @@
   (walk/postwalk
     (fn [v]
       (if (and (string? v) (> (count v) limit))
-        (str (subs v 0 limit)
-             "…[cch truncated " (- (count v) limit) " chars]")
+        (let [head (event-payload/safe-prefix v limit)]
+          (str head "…[cch truncated " (- (count v) (count head)) " chars]"))
         v))
     x))
 
 (defn prune-payload
   "Shrink a hook payload before it is persisted.
 
-  Only `tool_response` is touched — inputs, decisions and metadata are
-  small and are what queries actually read. Tools in
-  `verbatim-response-tools` are exempt. Pure."
+  This first pass touches only `tool_response`. Tools in
+  `verbatim-response-tools` bypass this pass; the total encoded size cap
+  at the storage boundary applies to every event. Pure."
   [input]
   (if (or (contains? verbatim-response-tools (:tool_name input))
           (not (contains? input :tool_response)))
     input
     (update input :tool_response truncate-long-strings max-response-chars)))
+
+(defn diagnostic-payload
+  "Prepare only the diagnostic copy. Named policy hooks retain a short
+  prompt preview even if the universal observer is disabled. The observer
+  keeps its prompt subject to the total storage cap."
+  [input]
+  (cond-> (prune-payload (dissoc input :cch/hook-name))
+    (and (= "UserPromptSubmit" (:hook_event_name input))
+         (:cch/hook-name input)
+         (not= "event-log" (:cch/hook-name input))
+         (string? (:prompt input))
+         (> (count (:prompt input)) 512))
+    (assoc :prompt (truncate-long-strings (:prompt input) 512)
+           :cch_prompt_preview {:original_chars (count (:prompt input))
+                                :full_prompt_observer "event-log (when enabled)"})))
 
 (defn wrap-timing
   "Adds :cch/elapsed-ms to result metadata. When the handler returns nil
@@ -85,8 +101,8 @@
   Reads :cch/elapsed-ms from result metadata if present (set by wrap-timing).
   Degrades gracefully to nil elapsed time if timing middleware is absent.
 
-  Captures the full input payload (minus cch's internal :cch/hook-name
-  marker) as JSON in the `extra` column so every row carries
+  Captures a bounded diagnostic input copy (minus cch's internal
+  :cch/hook-name marker) as JSON in the `extra` column so each row carries
   event-specific fields that don't map to structured columns —
   trigger for PreCompact, reason for SessionEnd, prompt for
   UserPromptSubmit, etc.
@@ -96,8 +112,8 @@
   [handler]
   (fn [input]
     (let [result    (handler input)
-          extra     (json/generate-string
-                      (prune-payload (dissoc input :cch/hook-name)))
+          extra     (event-payload/cap-extra
+                      (json/generate-string (diagnostic-payload input)))
           ;; SQLite-column shape — matches cch.log/query-events output
           ;; so the server's event-card renderer can consume either a
           ;; freshly-logged row or a historical one without divergence.

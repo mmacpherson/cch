@@ -23,6 +23,7 @@
             [babashka.fs :as fs]
             [cch.activity-trace :as activity-trace]
             [cch.db :as db]
+            [cch.event-payload :as event-payload]
             [cch.migrate :as migrate]
             [cch.usage-observation :as usage]
             [clojure.java.io :as io]
@@ -202,7 +203,8 @@
     - otherwise          → fire-and-forget per-call sqlite3 subprocess"
   [{:keys [hook-name event-type tool-name file-path cwd
            session-id decision reason elapsed-ms extra agent]}]
-  (let [path  (db/db-path)
+  (let [extra (event-payload/cap-extra extra)
+        path  (db/db-path)
         sync? (= "1" (System/getenv "CCH_LOG_SYNC"))
         ;; SQL text for the per-call fallback only; the writer binds
         ;; parameters instead.

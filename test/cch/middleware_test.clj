@@ -3,6 +3,8 @@
             [cch.middleware :as mw]
             [cch.core :as core]
             [cch.log]
+            [cheshire.core :as json]
+            [cch.events :as events]
             [clojure.string]))
 
 (deftest test-wrap-timing
@@ -130,3 +132,52 @@
         (is (= {:file_path "/tmp/x"} (:tool_input out)))))
     (testing "a payload with no tool_response is returned unchanged"
       (is (= base (mw/prune-payload base))))))
+
+(deftest duplicate-prompts-only-change-the-diagnostic-copy
+  (let [prompt (apply str (repeat 100000 "synthetic prompt "))
+        input {:hook_event_name "UserPromptSubmit" :session_id "synthetic"
+               :cch/hook-name "context-governor" :prompt prompt}
+        seen (atom nil)
+        stored (atom nil)
+        published (atom nil)
+        decision {:decision :deny :reason "synthetic decision"}]
+    (with-redefs [cch.log/log-event! #(reset! stored %)
+                  events/publish! #(reset! published %)]
+      (is (= decision ((mw/wrap-logging #(do (reset! seen %) decision)) input))))
+    (is (= input @seen) "policy execution receives the raw, complete input")
+    (is (= prompt (:prompt input)))
+    (let [diagnostic (json/parse-string (:extra @stored) true)]
+      (is (clojure.string/starts-with? (:prompt diagnostic) (subs prompt 0 512)))
+      (is (clojure.string/includes? (:prompt diagnostic) "cch truncated"))
+      (is (= (count prompt) (get-in diagnostic [:cch_prompt_preview :original_chars])))
+      (is (< (count (:prompt diagnostic)) 600)
+          "a useful preview survives even without an observer row"))
+    (is (= (:extra @stored) (:extra @published)))
+    (is (= :deny (:decision @stored)))
+    (is (= prompt (:prompt (mw/diagnostic-payload (assoc input :cch/hook-name "event-log")))))
+    (is (= prompt (:prompt (mw/diagnostic-payload (dissoc input :cch/hook-name)))))
+    (is (= prompt (:prompt (mw/diagnostic-payload (assoc input :hook_event_name "Stop")))))))
+
+(deftest short-prompts-stay-available-in-policy-diagnostics
+  (let [input {:hook_event_name "UserPromptSubmit" :cch/hook-name "policy"
+               :prompt "synthetic short prompt"}]
+    (is (= (:prompt input) (:prompt (mw/diagnostic-payload input))))
+    (is (not (contains? (mw/diagnostic-payload input) :cch_prompt_preview)))))
+
+(deftest prompt-preview-keeps-supplementary-characters-whole
+  (doseq [ascii-count [510 511]]
+    (let [ascii (apply str (repeat ascii-count "a"))
+          prompt (str ascii "😀tail")
+          input {:hook_event_name "UserPromptSubmit" :cch/hook-name "policy"
+                 :prompt prompt}
+          preview (:prompt (mw/diagnostic-payload input))
+          head (if (= 510 ascii-count) (str ascii "😀") ascii)
+          expected (str head "…[cch truncated " (- (count prompt) (count head)) " chars]")
+          ;; UTF-8 encoding replaces an isolated surrogate. Verify the
+          ;; diagnostic survives its real persistence encoding unchanged.
+          roundtrip (String. (.getBytes (json/generate-string {:prompt preview})
+                                         java.nio.charset.StandardCharsets/UTF_8)
+                             java.nio.charset.StandardCharsets/UTF_8)]
+      (is (= expected preview))
+      (is (= preview (:prompt (json/parse-string roundtrip true))))
+      (is (= prompt (:prompt input))))))

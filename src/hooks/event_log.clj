@@ -9,7 +9,7 @@
   behavior. The no-output response shape is handled by cch.protocol.
 
   Why it's trivial: wrap-logging already captures hook-name, event-type,
-  and the full input payload (as JSON in the `extra` column). Nothing
+  and a bounded input diagnostic copy (as JSON in `extra`). Nothing
   event-specific needs to happen in the hook body."
   (:require [cch.core :refer [defhook]]))
 

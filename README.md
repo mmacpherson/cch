@@ -232,6 +232,27 @@ sensitive data. The complete event log stays in the runner's local SQLite
 database. Fleet federation publishes purpose-built activity and usage
 observations rather than copying the raw event tables.
 
+Event diagnostic payloads (`events.extra`) have a 64 KiB UTF-8 size cap at
+insertion. Oversized payloads retain event identity fields and bounded previews
+as valid JSON, with `cch_payload_truncation` recording original bytes and the
+limit. This includes Bash output and collections of short strings. Hook inputs,
+tool execution, decisions, context snapshots, and usage observations are unchanged.
+The universal `event-log` observer retains prompts subject to this cap. Other
+named `UserPromptSubmit` hooks keep at most 512 prompt characters plus a
+truncation marker and `cch_prompt_preview` metadata. These useful previews
+remain available when the observer is disabled, without duplicating large prompts.
+
+Override the storage limit in the global config and restart the server:
+
+```yaml
+log:
+  max-payload-bytes: 65536
+```
+
+The value must be an integer of at least 1024 bytes; invalid settings use the
+default. This limit controls newly inserted diagnostics, independently of the
+age-based retention below.
+
 `cch serve` prunes that database once a day so it does not grow without limit.
 Stored payloads are cleared after 30 days, leaving the event row (time, session,
 hook, tool, decision) for statistics; event rows are deleted after a year and

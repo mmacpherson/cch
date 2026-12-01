@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [cch.db :as db]
             [cch.log :as log]
+            [cch.event-payload :as payload]
             [cheshire.core :as json]
             [babashka.fs :as fs]
             [babashka.process :as p]
@@ -386,3 +387,27 @@
             (is (= "allow" (:decision (first rows))))
             (is (= failures-before (:count (log/writer-health))))))
         (finally (fs/delete-tree tmp-dir))))))
+
+(deftest direct-event-storage-caps-diagnostics
+  (let [tmp-dir (str (fs/create-temp-dir {:prefix "payload-storage-"}))
+        path (str tmp-dir "/events.db")
+        extra (json/generate-string {:session_id "synthetic-session"
+                                     :tool_use_id "synthetic-tool"
+                                     :tool_response (vec (repeat 10000 "synthetic output"))})]
+    (try
+      (with-redefs [db/db-path (constantly path)]
+        (log/start-writer!)
+        (try
+          (log/log-event! {:session-id "synthetic-session" :hook-name "event-log"
+                           :event-type "PostToolUse" :tool-name "Bash"
+                           :decision :deny :reason "synthetic reason" :extra extra})
+          (finally (log/stop-writer!)))
+        (let [row (first (db/query "SELECT * FROM events"))
+              stored (json/parse-string (:extra row) true)]
+          (is (<= (payload/encoded-bytes (:extra row)) payload/max-payload-bytes))
+          (is (= "synthetic-session" (:session_id row) (:session_id stored)))
+          (is (= "synthetic-tool" (:tool_use_id stored)))
+          (is (= "deny" (:decision row)))
+          (is (= "synthetic reason" (:reason row)))
+          (is (:cch_payload_truncation stored))))
+      (finally (fs/delete-tree tmp-dir)))))
