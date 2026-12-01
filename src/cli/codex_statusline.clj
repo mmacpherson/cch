@@ -32,19 +32,26 @@
   (let [response (codex/rpc! client "config/read" {:includeLayers true})
         layer (user-layer response)
         dir (share)
-        script (str dir "/codex-statusline.py")]
+        script (str dir "/codex-statusline.py")
+        updating? (fs/exists? (backup-path))
+        select? (or (not updating?)
+                    (= selection (get-in (:config layer) [:tui :status_line_provider])))]
     (when-not (map? layer)
       (throw (ex-info "Codex omitted its user config layer; cannot safely save previous settings." {})))
     (fs/create-dirs dir)
     (when-not (fs/exists? (backup-path))
       (settings/write-config! (backup-path)
                               (json/generate-string (previous-values (:config layer)))))
-    (doseq [name ["codex-statusline.py" "statusline-render.sh"]]
-      (spit (str dir "/" name) (slurp (io/resource name))))
-    (codex/rpc! client "config/batchWrite"
-                (cond-> {:edits (edits script) :reloadUserConfig true}
-                  (:version layer) (assoc :expectedVersion (:version layer))))
-    {:provider selection :script script}))
+    (doseq [name ["statusline-render.sh" "codex-statusline.py"]]
+      ;; Workers read their installed source between requests: publish complete files.
+      (settings/write-config! (str dir "/" name) (slurp (io/resource name))))
+    ;; Identical config needs no reload: existing workers refresh their own code.
+    (when (and select?
+               (not= (previous-values (:config layer)) (mapv :value (edits script))))
+      (codex/rpc! client "config/batchWrite"
+                  (cond-> {:edits (edits script) :reloadUserConfig true}
+                    (:version layer) (assoc :expectedVersion (:version layer)))))
+    {:provider selection :script script :selected select?}))
 
 (defn uninstall! [client]
   (when (fs/exists? (backup-path))
@@ -69,7 +76,10 @@
         (println (if (:restored (uninstall! client))
                    "Restored the previous Codex status-line configuration."
                    "Preserved the current Codex footer configuration."))
-        (do (install! client)
-            (println "Installed and selected CCH's Codex status line.")
-            (println "Reopen existing Codex TUIs to load the experimental footer.")))
+        (let [result (install! client)]
+          (println (if (:selected result)
+                     "Installed and selected CCH's Codex status line."
+                     "Updated CCH's Codex footer files; preserved your current provider."))
+          (println "Refresh-capable footer workers load updates on their next read.")
+          (println "Reopen TUIs using an older worker once; MCP reload alone may retain it.")))
       (finally (codex/close-client! client)))))

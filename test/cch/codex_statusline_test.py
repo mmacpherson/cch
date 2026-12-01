@@ -159,6 +159,157 @@ esac
             )
             self.assertEqual(replies[3]["error"]["code"], -32602)
 
+    def test_running_worker_loads_replaced_source_without_transport_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d, "codex-statusline.py")
+            source = SCRIPT.read_text().replace(
+                'if method == "ping":\n        return {}',
+                'if method == "ping":\n        return {"revision": 1}',
+            )
+            script.write_text(source)
+            with subprocess.Popen(
+                ["python3", str(script)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as process:
+
+                def request(request_id, method="ping", params=None):
+                    process.stdin.write(
+                        json.dumps(
+                            {
+                                "id": request_id,
+                                "method": method,
+                                "params": {} if params is None else params,
+                            }
+                        )
+                        + "\n"
+                    )
+                    process.stdin.flush()
+                    return json.loads(process.stdout.readline())
+
+                try:
+                    self.assertEqual(
+                        request(1),
+                        {"jsonrpc": "2.0", "id": 1, "result": {"revision": 1}},
+                    )
+                    original_pid = process.pid
+                    before = script.stat()
+                    updated = source.replace(
+                        'return {"revision": 1}', 'return {"revision": 2}'
+                    )
+                    self.assertEqual(len(updated), len(source))
+                    replacement = Path(d, "replacement.py")
+                    replacement.write_text(updated)
+                    replacement.replace(script)
+                    # Do not rely on a new mtime or importlib bytecode caches.
+                    os.utime(script, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    self.assertEqual(request(2)["result"], {"revision": 2})
+                    self.assertEqual(process.pid, original_pid)
+                    self.assertIsNone(process.poll())
+                    script.write_text("invalid Python update !!")
+                    self.assertEqual(request(3)["result"], {"revision": 2})
+                    script.unlink()
+                    self.assertEqual(request(4)["result"], {"revision": 2})
+                    # Syntactically valid updates can fail only on invocation.
+                    for request_id, failure in [
+                        (5, "missing_revision"),
+                        (6, '(_ for _ in ()).throw(RuntimeError("broken"))'),
+                        (60, "(_ for _ in ()).throw(SystemExit(9))"),
+                        (61, 'getattr(None, "missing_helper")'),
+                        (62, '(_ for _ in ()).throw(OSError("broken renderer"))'),
+                        (63, '(_ for _ in ()).throw(ValueError("internal bug"))'),
+                        (64, '(_ for _ in ()).throw(TypeError("internal bug"))'),
+                        (65, '{}["missing_helper"]'),
+                    ]:
+                        script.write_text(
+                            updated.replace(
+                                'return {"revision": 2}', "return " + failure
+                            )
+                        )
+                        self.assertEqual(request(request_id)["result"], {"revision": 2})
+                    script.write_text(updated + "\nraise SystemExit(7)\n")
+                    self.assertEqual(request(7)["result"], {"revision": 2})
+                    # A revision may pass ping before failing on another method.
+                    broken_later = updated.replace(
+                        'if method == "tools/list":\n        return {"tools": [TOOL]}',
+                        'if method == "tools/list":\n        raise RuntimeError("broken catalog")',
+                    )
+                    script.write_text(broken_later)
+                    self.assertEqual(request(8)["result"], {"revision": 2})
+                    self.assertEqual(
+                        request(9, "tools/list")["result"]["tools"][0]["name"],
+                        "statusline",
+                    )
+                    # Legitimate validation errors must retain wire semantics.
+                    self.assertEqual(request(10, "unknown")["error"]["code"], -32601)
+                    self.assertEqual(
+                        request(11, "resources/read", {"uri": "ui://unknown"})["error"][
+                            "code"
+                        ],
+                        -32602,
+                    )
+                    self.assertEqual(
+                        request(110, "tools/call", "invalid params")["error"]["code"],
+                        -32602,
+                    )
+                    for request_id, invalid in enumerate(
+                        [
+                            [],
+                            {"uri": provider.URI, "_meta": []},
+                            {
+                                "uri": provider.URI,
+                                "_meta": {
+                                    "com.openai/codex-statusline-state": {"thread": []}
+                                },
+                            },
+                            {
+                                "uri": provider.URI,
+                                "_meta": {
+                                    "com.openai/codex-statusline-state": {
+                                        "account": {"rate_limits": "invalid"}
+                                    }
+                                },
+                            },
+                        ],
+                        start=111,
+                    ):
+                        self.assertEqual(
+                            request(request_id, "resources/read", invalid)["error"][
+                                "code"
+                            ],
+                            -32602,
+                        )
+                    script.write_text(source)
+                    self.assertEqual(request(12)["result"], {"revision": 1})
+                    self.assertEqual(process.pid, original_pid)
+                    self.assertIsNone(process.poll())
+                finally:
+                    process.stdin.close()
+                    process.wait(timeout=5)
+                self.assertEqual(process.returncode, 0)
+                diagnostics = process.stderr.read()
+                for failure in [
+                    "SyntaxError",
+                    "NameError",
+                    "RuntimeError",
+                    "SystemExit",
+                    "AttributeError",
+                    "OSError",
+                    "ValueError",
+                    "TypeError",
+                    "KeyError",
+                ]:
+                    self.assertIn(failure, diagnostics)
+
+    def test_refresh_does_not_suppress_keyboard_interrupt(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d, "codex-statusline.py")
+            script.write_text("raise KeyboardInterrupt()")
+            with self.assertRaises(KeyboardInterrupt):
+                provider.LiveProvider(script)("ping", {})
+
     def test_missing_snapshot_and_bounded_slow_renderer(self):
         self.assertEqual(provider.payload({})["model"]["display_name"], "Codex")
         with tempfile.TemporaryDirectory() as d:

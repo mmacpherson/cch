@@ -1,5 +1,6 @@
 """Codex MCP footer bridge to CCH's shared status-line renderer (stdlib only)."""
 
+import hashlib
 import json
 import os
 import re
@@ -121,12 +122,67 @@ def render(state):
     return data["model"]["display_name"]
 
 
+class ProtocolError(ValueError):
+    """Explicit validation error, recognizable across freshly loaded modules."""
+
+    def __init__(self, message, code=-32602):
+        super().__init__(message)
+        self.cch_protocol_code = code
+
+
+def protocol_code(error):
+    code = getattr(error, "cch_protocol_code", None)
+    return code if code in (-32601, -32602) else None
+
+
+def object_or_empty(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ProtocolError("Expected an object")
+    return value
+
+
+def validate_state(state):
+    state = object_or_empty(state)
+    thread = object_or_empty(state.get("thread"))
+    model = object_or_empty(thread.get("model"))
+    for key in (
+        "display_name",
+        "id",
+        "reasoning_level",
+        "service_tier_display_name",
+        "service_tier",
+    ):
+        if model.get(key) is not None and not isinstance(model[key], str):
+            raise ProtocolError("Expected model text")
+    usage = object_or_empty(thread.get("usage"))
+    object_or_empty(usage.get("context"))
+    object_or_empty(thread.get("workspace"))
+    account = object_or_empty(state.get("account"))
+    limits = account.get("rate_limits")
+    if limits is not None:
+        if not isinstance(limits, list):
+            raise ProtocolError("Expected rate limit array")
+        for limit in limits:
+            if not isinstance(limit, dict):
+                raise ProtocolError("Expected rate limit object")
+            limit = object_or_empty(limit)
+            for key in ("primary_limit", "secondary_limit"):
+                window = object_or_empty(limit.get(key))
+                minutes = window.get("window_minutes")
+                if minutes is not None and not isinstance(minutes, (int, float)):
+                    raise ProtocolError("Expected numeric window length")
+    return state
+
+
 def respond(method, params):
+    params = object_or_empty(params)
     if method == "initialize":
         return {
             "protocolVersion": "2025-06-18",
             "capabilities": {"tools": {}, "resources": {}},
-            "serverInfo": {"name": "cch-statusline", "version": "1.0.1"},
+            "serverInfo": {"name": "cch-statusline", "version": "1.1.0"},
         }
     if method == "ping":
         return {}
@@ -134,7 +190,7 @@ def respond(method, params):
         return {"tools": [TOOL]}
     if method == "tools/call":
         if params.get("name") != "statusline":
-            raise ValueError("Unknown tool")
+            raise ProtocolError("Unknown tool")
         return {
             "content": [{"type": "text", "text": "CCH status line resource: " + URI}]
         }
@@ -148,10 +204,12 @@ def respond(method, params):
         return {"resourceTemplates": []}
     if method == "resources/read":
         if params.get("uri") != URI:
-            raise ValueError("Unknown resource")
-        state = (params.get("_meta") or {}).get(
-            "com.openai/codex-statusline-state"
-        ) or {}
+            raise ProtocolError("Unknown resource")
+        state = validate_state(
+            object_or_empty(params.get("_meta")).get(
+                "com.openai/codex-statusline-state"
+            )
+        )
         return {
             "contents": [
                 {
@@ -161,10 +219,79 @@ def respond(method, params):
                 }
             ]
         }
-    raise KeyError(method)
+    raise ProtocolError("Method not found", -32601)
+
+
+class LiveProvider:
+    """Refresh implementation between requests without replacing Codex's transport.
+
+    Codex retains stdio workers for existing threads. Read source bytes instead
+    of import caches (mtime/size can be unchanged), and only publish a complete,
+    successfully loaded revision. The MCP wire loop remains stable for the life
+    of this worker; provider/UI behavior comes from the installed revision.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.digest = None
+        self.respond = respond
+        self.previous = respond
+
+    def __call__(self, method, params):
+        candidate, digest = self.respond, self.digest
+        try:
+            source = self.path.read_bytes()
+            digest = hashlib.sha256(source).digest()
+            if digest != self.digest:
+                namespace = {
+                    "__file__": str(self.path),
+                    "__name__": "cch_statusline_live",
+                }
+                exec(compile(source, str(self.path), "exec"), namespace)  # noqa: S102 - Reload owner-installed source, never request data.
+                candidate = namespace["respond"]
+                if not callable(candidate):
+                    raise TypeError("provider respond must be callable")
+        except (Exception, SystemExit) as error:  # noqa: BLE001 - Isolate a failed optional implementation update.
+            # A failed/removed update must not strand the footer polling loop.
+            # Never emit diagnostics on the JSON-RPC stdout channel.
+            print(
+                "CCH footer update unavailable: " + type(error).__name__,
+                file=sys.stderr,
+            )
+            candidate, digest = self.respond, self.digest
+
+        # All provider methods are read-only, so a failed update can safely be
+        # retried against the retained implementation. Validate by invocation
+        # before promotion; keep the preceding revision for failures discovered
+        # only after another method (for example ping) succeeded.
+        attempted = []
+        for handler in (candidate, self.respond, self.previous, respond):
+            if any(handler is previous for previous in attempted):
+                continue
+            attempted.append(handler)
+            try:
+                result = handler(method, params)
+            except (Exception, SystemExit) as error:
+                # Built-in exception types can also be implementation bugs.
+                # Only deliberately marked validation errors cross the wire.
+                if protocol_code(error) is not None:
+                    raise
+                print(
+                    "CCH footer update unavailable: " + type(error).__name__,
+                    file=sys.stderr,
+                )
+                continue
+            if handler is candidate and candidate is not self.respond:
+                self.previous, self.respond = self.respond, candidate
+                self.digest = digest
+            elif handler is not self.respond:
+                self.respond, self.digest = handler, None
+            return result
+        raise RuntimeError("No working CCH footer implementation")
 
 
 def main():
+    live = LiveProvider(__file__)
     for line in sys.stdin:
         reply = {"jsonrpc": "2.0", "id": None}
         try:
@@ -177,15 +304,17 @@ def main():
                 continue
             else:
                 reply["id"] = request["id"]
-                reply["result"] = respond(
-                    request["method"], request.get("params") or {}
-                )
+                reply["result"] = live(request["method"], request.get("params", {}))
         except json.JSONDecodeError:
             reply["error"] = {"code": -32700, "message": "Parse error"}
-        except KeyError:
-            reply["error"] = {"code": -32601, "message": "Method not found"}
-        except (TypeError, ValueError, AttributeError, OSError):
-            reply["error"] = {"code": -32602, "message": "Invalid parameters"}
+        except Exception as error:  # noqa: BLE001 - JSON-RPC fault boundary preserves the transport.
+            code = protocol_code(error) or -32603
+            message = {
+                -32601: "Method not found",
+                -32602: "Invalid parameters",
+                -32603: "Footer implementation unavailable",
+            }[code]
+            reply["error"] = {"code": code, "message": message}
         print(json.dumps(reply, ensure_ascii=False), flush=True)
 
 

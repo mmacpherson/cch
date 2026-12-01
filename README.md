@@ -185,6 +185,15 @@ With the shared Codex app server running, opt in using
 `cch codex-statusline`. It enables the feature and selects the provider through
 Codex's atomic config API, preserving the three previous settings in an
 owner-only sidecar. Reopen existing TUIs if the footer has not switched.
+Once a refresh-capable worker is running, provider/UI updates from `cch codex-statusline` or
+`scripts/install` updates take effect on its next footer read, without restarting
+the worker, the app server, or agent turns. Source files are replaced atomically;
+an update that cannot load retains the last working implementation. Updating the installed
+files cannot retrofit workers started before this refresh support: reopen those
+TUIs once. Codex's MCP reload and provider reselection can retain those workers.
+Repeated installation refreshes the files while preserving a provider you selected
+after the original opt-in.
+Changes to the transport loop or refresh mechanism itself still require a worker restart.
 `cch codex-statusline --uninstall` restores the previous selection and settings;
 a provider selected afterward is preserved. The original built-in item list
 is retained. Footer reads never publish usage snapshots or send messages.

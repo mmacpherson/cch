@@ -53,3 +53,41 @@
         (is (zero? @writes))
         (is (fs/exists? (str dir "/codex-statusline-backup.json"))))
       (finally (fs/delete-tree dir)))))
+
+(deftest update-preserves-later-selection-and-original-backup
+  (let [dir (str (fs/create-temp-dir {:prefix "codex-footer-update-"}))
+        calls (atom [])
+        backup "[null,\"default\",null]"
+        script (str dir "/codex-statusline.py")]
+    (try
+      (spit (str dir "/codex-statusline-backup.json") backup)
+      (spit script "previous worker source")
+      (with-redefs [cli.codex-statusline/share (constantly dir)
+                    codex/rpc! (fn [_ method params]
+                                 (swap! calls conj [method params])
+                                 {:layers [{:name {:type "user"} :version "current"
+                                            :config {:tui {:status_line_provider "default"
+                                                           :status_line ["model-name"]}}}]})]
+        (is (false? (:selected (statusline/install! nil))))
+        (is (= ["config/read"] (mapv first @calls)))
+        (is (= backup (slurp (str dir "/codex-statusline-backup.json"))))
+        (is (not= "previous worker source" (slurp script))))
+      (finally (fs/delete-tree dir)))))
+
+(deftest updating-owned-worker-does-not-reload-identical-config
+  (let [dir (str (fs/create-temp-dir {:prefix "codex-footer-owned-"}))
+        calls (atom [])
+        script (str dir "/codex-statusline.py")
+        installed {:features {:tui_extensions_statusline true}
+                   :tui {:status_line_provider statusline/selection
+                         :status_line ["model-name"]}
+                   :mcp_servers {:cch-statusline (:value (last (statusline/edits script)))}}]
+    (try
+      (spit (str dir "/codex-statusline-backup.json") "[null,null,null]")
+      (with-redefs [cli.codex-statusline/share (constantly dir)
+                    codex/rpc! (fn [_ method _]
+                                 (swap! calls conj method)
+                                 {:layers [{:name {:type "user"} :config installed}]})]
+        (is (:selected (statusline/install! nil)))
+        (is (= ["config/read"] @calls)))
+      (finally (fs/delete-tree dir)))))
