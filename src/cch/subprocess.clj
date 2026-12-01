@@ -4,14 +4,26 @@
   Output streams are drained concurrently on virtual threads. Unlike future-
   backed helpers, these joined threads do not keep one-shot cch JVMs alive for
   an executor keepalive period after the command has completed."
-  (:import [java.lang ProcessHandle]
+  (:import [java.io ByteArrayOutputStream InputStream]
+           [java.lang ProcessHandle]
            [java.nio.charset StandardCharsets]
            [java.util.concurrent TimeUnit]))
 
-(defn- capture-stream! [stream destination error]
+(def ^:const default-max-output-bytes (* 4 1024 1024))
+
+(defn- capture-stream! [^InputStream stream destination error ^long max-bytes]
   (try
-    (reset! destination (String. (.readAllBytes stream)
-                                  StandardCharsets/UTF_8))
+    (let [buf (byte-array 8192)
+          baos (ByteArrayOutputStream.)]
+      (loop [kept 0]
+        (let [n (.read stream buf)]
+          (when (pos? n)
+            (let [room (- max-bytes kept)
+                  take-n (min n (max 0 room))]
+              (when (pos? take-n)
+                (.write baos buf 0 take-n))
+              (recur (+ kept take-n))))))
+      (reset! destination (.toString baos StandardCharsets/UTF_8)))
     (catch Exception cause
       (reset! error cause))))
 
@@ -19,19 +31,35 @@
   (doseq [^ProcessHandle child (iterator-seq (.iterator (.descendants process)))]
     (.destroyForcibly child))
   (.destroyForcibly process)
-  (.waitFor process))
+  (.waitFor process 500 TimeUnit/MILLISECONDS))
+
+(defn- remaining-ms ^long [^long deadline-ns]
+  (max 0 (quot (- deadline-ns (System/nanoTime)) 1000000)))
+
+(defn- join-within! [^Thread t deadline-ns]
+  (if deadline-ns
+    (let [rem (remaining-ms deadline-ns)]
+      (when (pos? rem)
+        (.join t rem))
+      (not (.isAlive t)))
+    (do (.join t) true)))
 
 (defn run
   "Run argv without a shell and return {:exit :out :err}.
 
   Stdin is closed immediately, so a command that unexpectedly prompts reads
-  EOF instead of waiting forever. With :timeout-ms, a command that has not
-  exited in time is killed with its descendants and an ex-info of type
-  :subprocess-timeout is thrown; long-lived loops must always pass one."
+  EOF instead of waiting forever. With :timeout-ms, the total deadline covers
+  both process exit and stdout/stderr stream completion (including grandchildren
+  that inherit pipes): on expiry the process tree is killed, streams are closed,
+  and an ex-info of type :subprocess-timeout is thrown. Captured stdout/stderr
+  are bounded by :max-output-bytes (default 4 MiB)."
   ([argv] (run argv nil))
-  ([argv {:keys [timeout-ms env]}]
+  ([argv {:keys [timeout-ms env max-output-bytes]
+          :or {max-output-bytes default-max-output-bytes}}]
    (let [builder (ProcessBuilder. ^java.util.List (vec argv))
          _ (when env (.putAll (.environment builder) env))
+         deadline-ns (when timeout-ms
+                       (+ (System/nanoTime) (* (long timeout-ms) 1000000)))
          process (.start builder)
          out (atom "")
          err (atom "")
@@ -39,24 +67,29 @@
          _ (.close (.getOutputStream process))
          out-thread (Thread/startVirtualThread
                       ^Runnable
-                      #(capture-stream! (.getInputStream process) out stream-error))
+                      #(capture-stream! (.getInputStream process) out stream-error max-output-bytes))
          err-thread (Thread/startVirtualThread
                       ^Runnable
-                      #(capture-stream! (.getErrorStream process) err stream-error))
-         exited? (if timeout-ms
-                   (.waitFor process (long timeout-ms) TimeUnit/MILLISECONDS)
-                   (do (.waitFor process) true))]
-     (when-not exited?
+                      #(capture-stream! (.getErrorStream process) err stream-error max-output-bytes))
+         exited? (if deadline-ns
+                   (.waitFor process (remaining-ms deadline-ns) TimeUnit/MILLISECONDS)
+                   (do (.waitFor process) true))
+         streams-done? (and exited?
+                            (join-within! out-thread deadline-ns)
+                            (join-within! err-thread deadline-ns))]
+     (when-not streams-done?
        (kill-tree! process)
-       (.join out-thread 1000)
-       (.join err-thread 1000)
+       (try (.close (.getInputStream process)) (catch Exception _ nil))
+       (try (.close (.getErrorStream process)) (catch Exception _ nil))
+       (.interrupt out-thread)
+       (.interrupt err-thread)
+       (.join out-thread 200)
+       (.join err-thread 200)
        (throw (ex-info (str "Command timed out after " timeout-ms " ms: "
                             (first argv))
                        {:type :subprocess-timeout
                         :command (first argv)
                         :timeout-ms timeout-ms})))
-     (.join out-thread)
-     (.join err-thread)
      (when-let [cause @stream-error]
        (throw cause))
      {:exit (.exitValue process) :out @out :err @err})))
