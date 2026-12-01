@@ -2,6 +2,7 @@
   "PluMCP stdio facade for cch's native session directory and router."
   (:require [cch.control.codex :as codex]
             [cch.control.codex-binding :as codex-binding]
+            [cch.control.contracts :as contracts]
             [cch.control.core :as control]
             [cch.control.mcp-idle :as idle]
             [cheshire.core :as json]
@@ -65,10 +66,6 @@
       (when-not (= "operator" inferred) inferred))
     (claim! (assoc request :agent "claude"))))
 
-(def ^:private send-message-keys
-  #{:target :route :message :message_id :message-id
-    :in_reply_to :in-reply-to :source_proof :source-proof})
-
 (defn- runtime-key?
   "Recognize only the internal metadata field attached by Codex's code-mode
   MCP bridge. Depending on the bridge path it may retain a namespace or arrive
@@ -76,6 +73,11 @@
   [key]
   (and (or (keyword? key) (symbol? key) (string? key))
        (= "runtime" (name key))))
+
+(defn- strip-runtime [arguments]
+  (if (map? arguments)
+    (apply dissoc arguments (filter runtime-key? (keys arguments)))
+    arguments))
 
 (defn- reject-duplicate-aliases!
   [tool-name arguments aliases label]
@@ -89,77 +91,79 @@
   the generic message tool. Provider credentials, permission replies, raw
   frames, and command input are not fields in this capability."
   [arguments caller]
-  (let [unsupported (seq (remove #(or (contains? send-message-keys %)
-                                       (runtime-key? %))
-                                 (keys arguments)))
-        route (:route arguments)]
-    (when unsupported
-      (throw (ex-info (str "send_message accepts only its documented text envelope; "
-                           "unsupported fields: "
-                           (str/join ", " (sort (map name unsupported))))
-                      {:type :unsupported-control-input
-                       :fields (vec (sort (map name unsupported)))})))
-    (reject-duplicate-aliases! "send_message" arguments
-                               [:target :route] "destination")
-    (reject-duplicate-aliases! "send_message" arguments
-                               [:message_id :message-id] "message id")
-    (reject-duplicate-aliases! "send_message" arguments
-                               [:in_reply_to :in-reply-to] "in-reply-to id")
-    (reject-duplicate-aliases! "send_message" arguments
-                               [:source_proof :source-proof] "source proof")
-    (when (and (not (contains? hook-bound-callers caller))
-               (some #(contains? arguments %) [:source_proof :source-proof]))
-      (throw (ex-info "source_proof is reserved for trusted provider hooks"
-                      {:type :unsupported-control-input
-                       :fields ["source_proof"]})))
-    (cond-> (apply dissoc arguments
-                   :route :message-id :in-reply-to :source-proof
-                   (filter runtime-key? (keys arguments)))
-      route (assoc :target route)
-      (contains? arguments :message-id)
-      (assoc :message_id (:message-id arguments))
-      (contains? arguments :in-reply-to)
-      (assoc :in_reply_to (:in-reply-to arguments))
-      (contains? arguments :source-proof)
-      (assoc :source_proof (:source-proof arguments)))))
+  (when-not (map? arguments)
+    (throw (ex-info "send_message arguments must be a map"
+                    {:type :unsupported-control-input})))
+  (reject-duplicate-aliases! "send_message" arguments
+                             [:target :route] "destination")
+  (reject-duplicate-aliases! "send_message" arguments
+                             [:message_id :message-id] "message id")
+  (reject-duplicate-aliases! "send_message" arguments
+                             [:in_reply_to :in-reply-to] "in-reply-to id")
+  (reject-duplicate-aliases! "send_message" arguments
+                             [:source_proof :source-proof] "source proof")
+  (when (and (not (contains? hook-bound-callers caller))
+             (some #(contains? arguments %) [:source_proof :source-proof]))
+    (throw (ex-info "source_proof is reserved for trusted provider hooks"
+                    {:type :unsupported-control-input
+                     :fields ["source_proof"]})))
+  (let [canonical (cond-> (dissoc (strip-runtime arguments)
+                                  :route :message-id :in-reply-to :source-proof)
+                    (contains? arguments :route)
+                    (assoc :target (:route arguments))
+                    (contains? arguments :message-id)
+                    (assoc :message_id (:message-id arguments))
+                    (contains? arguments :in-reply-to)
+                    (assoc :in_reply_to (:in-reply-to arguments))
+                    (contains? arguments :source-proof)
+                    (assoc :source_proof (:source-proof arguments)))]
+    (contracts/validate-mcp-send-message! canonical)))
 
 (defn- validate-alias-arguments! [arguments caller]
-  (let [supported #{:alias :source_proof :source-proof}
-        unsupported (seq (remove #(or (contains? supported %)
-                                       (runtime-key? %))
-                                 (keys arguments)))]
-    (when unsupported
-      (throw (ex-info
-               (str "set_session_alias accepts only alias; unsupported fields: "
-                    (str/join ", " (sort (map name unsupported))))
-               {:type :unsupported-control-input
-                :fields (vec (sort (map name unsupported)))})))
-    (reject-duplicate-aliases! "set_session_alias" arguments
-                               [:source_proof :source-proof] "source proof")
-    (when (and (not (contains? hook-bound-callers caller))
-               (some #(contains? arguments %) [:source_proof :source-proof]))
-      (throw (ex-info "source_proof is reserved for trusted provider hooks"
-                      {:type :unsupported-control-input
-                       :fields ["source_proof"]})))
-    (cond-> (apply dissoc arguments :source-proof
-                   (filter runtime-key? (keys arguments)))
-      (contains? arguments :source-proof)
-      (assoc :source_proof (:source-proof arguments)))))
+  (when-not (map? arguments)
+    (throw (ex-info "set_session_alias arguments must be a map"
+                    {:type :unsupported-control-input})))
+  (reject-duplicate-aliases! "set_session_alias" arguments
+                             [:source_proof :source-proof] "source proof")
+  (when (and (not (contains? hook-bound-callers caller))
+             (some #(contains? arguments %) [:source_proof :source-proof]))
+    (throw (ex-info "source_proof is reserved for trusted provider hooks"
+                    {:type :unsupported-control-input
+                     :fields ["source_proof"]})))
+  (let [canonical (cond-> (dissoc (strip-runtime arguments) :source-proof)
+                    (contains? arguments :source-proof)
+                    (assoc :source_proof (:source-proof arguments)))]
+    (contracts/validate-mcp-set-alias! canonical)))
+
+(defn- validate-get-session-arguments! [arguments]
+  (when-not (map? arguments)
+    (throw (ex-info "get_session arguments must be a map"
+                    {:type :unsupported-control-input})))
+  (reject-duplicate-aliases! "get_session" arguments
+                             [:session_id :session-id] "session id")
+  (let [canonical (cond-> (dissoc (strip-runtime arguments) :session-id)
+                    (contains? arguments :session-id)
+                    (assoc :session_id (:session-id arguments)))]
+    (contracts/validate-mcp-get-session! canonical)))
 
 (defn ^{:mcp-name "list_sessions" :mcp-type :tool}
   list-sessions
   "List active native Claude, Codex, and AGY sessions. Credentials and transcript
   content are never returned. Adapter failures appear in the errors array."
-  [_]
+  [{:as arguments}]
+  (contracts/validate-mcp-list-sessions! (strip-runtime (or arguments {})))
   (tool-result (control/list-sessions)))
 
+#_{:clj-kondo/ignore [:unused-binding]}
 (defn ^{:mcp-name "get_session" :mcp-type :tool}
   get-session
   "Get sanitized presence metadata for one cch route id."
   [{:keys [^{:doc "Route id such as claude:<uuid> or codex:<uuid>"
              :type "string"}
-           session_id]}]
-  (tool-result {:session (control/get-session session_id)}))
+           session_id]
+    :as arguments}]
+  (let [{:keys [session_id]} (validate-get-session-arguments! arguments)]
+    (tool-result {:session (control/get-session session_id)})))
 
 #_{:clj-kondo/ignore [:unused-binding]}
 (defn ^{:mcp-name "send_message" :mcp-type :tool}

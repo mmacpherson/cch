@@ -8,6 +8,7 @@
   (:require [cch.activity-observation :as activity]
             [cch.control.broker :as memory]
             [cch.control.broker-api :as api]
+            [cch.control.contracts :as contracts]
             [cch.control.naming :as naming]
             [cch.control.store :as store]
             [cch.control.usage-read-model :as usage-read-model]
@@ -392,8 +393,7 @@
   [^PostgresBroker broker
    {:keys [runner-id token sessions lease-ms local-ui-url]}]
   (authorize! broker runner-id token)
-  (when-not (memory/valid-label? runner-id)
-    (throw (ex-info "runner_id is invalid" {:type :invalid-runner})))
+  (contracts/validate-runner-id! runner-id)
   (let [timestamp-value (now broker)
         lease-ms (memory/clamp (or lease-ms (get-in broker [:options :lease-ms]))
                                1000 (* 5 60 1000))
@@ -543,29 +543,11 @@
 (defn- set-operator-session-alias! [^PostgresBroker broker request]
   (set-alias-as! broker (assoc request :require-owned-route? false)))
 
-(defn- validate-envelope!
-  [{:keys [source target message message-id]}]
-  (doseq [[field value] [[:source source] [:target target] [:message-id message-id]]]
-    (when-not (memory/valid-label? value)
-      (throw (ex-info (str (name field) " is invalid")
-                      {:type :invalid-message :field field}))))
-  (when (str/blank? message)
-    (throw (ex-info "message is required" {:type :invalid-message})))
-  (when (str/starts-with? (str/triml message) "/")
-    (throw (ex-info "command-mode input is not allowed"
-                    {:type :command-mode-not-allowed})))
-  (when (> (alength (.getBytes ^String message StandardCharsets/UTF_8))
-           memory/max-message-bytes)
-    (throw (ex-info "message is too large"
-                    {:type :message-too-large
-                     :max-bytes memory/max-message-bytes}))))
-
 (defn- enqueue-as!
   [^PostgresBroker broker
    {:keys [source target message message-id ttl-ms source-runner
            require-owned-source? seq in-reply-to] :as request}]
-  (validate-envelope! request)
-  (memory/validate-sequencing! request)
+  (contracts/validate-enqueue-envelope! request)
   (let [timestamp-value (now broker)
         digest (store/content-digest message)
         ttl-ms (memory/clamp (or ttl-ms (get-in broker [:options :message-ttl-ms]))
@@ -735,9 +717,7 @@
 (defn- ack!
   [^PostgresBroker broker {:keys [runner-id token message-id status failure]}]
   (authorize! broker runner-id token)
-  (when-not (contains? #{"delivered" "failed"} status)
-    (throw (ex-info "ack status must be delivered or failed"
-                    {:type :invalid-ack})))
+  (contracts/validate-ack-status! status)
   (let [messages (table (:schema broker) "messages")
         timestamp-value (now broker)]
     (locking broker

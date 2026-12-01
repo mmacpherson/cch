@@ -1,6 +1,7 @@
 (ns cch.control.broker-http
   "Small JSON/HTTP boundary around the disposable in-memory broker."
   (:require [cch.control.broker-api :as broker]
+            [cch.control.contracts :as contracts]
             [cch.control.switchboard :as switchboard]
             [cheshire.core :as json]
             [clojure.string :as str]
@@ -81,8 +82,9 @@
         (json-response 200 (broker/broker-summary b))
 
         (and (= :post request-method) (= "/v1/runners/register" uri))
-        (let [payload (read-json-capped request max-register-body-bytes
-                                        :register-too-large)]
+        (let [payload (->> (read-json-capped request max-register-body-bytes
+                                             :register-too-large)
+                           (contracts/validate-http-payload! :register))]
           (json-response 200
                          (broker/register-runner!
                            b (merge payload (credentials request payload)))))
@@ -93,32 +95,37 @@
           (json-response 200 {:sessions (broker/active-sessions b)}))
 
         (and (= :post request-method) (= "/v1/sessions/alias" uri))
-        (let [payload (read-json request)]
+        (let [payload (->> (read-json request)
+                           (contracts/validate-http-payload! :alias))]
           (json-response 200
                          {:session
                           (broker/set-session-alias!
                             b (merge payload (credentials request payload)))}))
 
         (and (= :post request-method) (= "/v1/messages" uri))
-        (let [payload (read-json request)]
+        (let [payload (->> (read-json request)
+                           (contracts/validate-http-payload! :enqueue))]
           (json-response 202
                          (broker/enqueue-message!
                            b (merge payload (credentials request payload)))))
 
         (and (= :post request-method) (= "/v1/runners/poll" uri))
-        (let [payload (read-json request)]
+        (let [payload (->> (read-json request)
+                           (contracts/validate-http-payload! :poll))]
           (json-response 200
                          (broker/poll-messages!
                            b (merge payload (credentials request payload)))))
 
         (and (= :post request-method) (= "/v1/messages/ack" uri))
-        (let [payload (read-json request)]
+        (let [payload (->> (read-json request)
+                           (contracts/validate-http-payload! :ack))]
           (json-response 200
                          (broker/ack-message!
                            b (merge payload (credentials request payload)))))
 
         (and (= :post request-method) (= "/v1/messages/status" uri))
-        (let [payload (read-json request)
+        (let [payload (->> (read-json request)
+                           (contracts/validate-http-payload! :message-status))
               {:keys [runner-id token]} (credentials request payload)]
           (if-let [message (broker/message-metadata
                              b runner-id token (:message-id payload))]
@@ -127,19 +134,22 @@
                                 :message "Unknown message"})))
 
         (and (= :post request-method) (= "/v1/usage-observations" uri))
-        (let [payload (read-json request)]
+        (let [payload (->> (read-json request)
+                           (contracts/validate-http-payload! :usage-publish))]
           (json-response 200
                          (broker/publish-usage-observations!
                            b (merge payload (credentials request payload)))))
 
         (and (= :post request-method) (= "/v1/usage-observations/read" uri))
-        (let [payload (read-json request)]
+        (let [payload (->> (read-json request)
+                           (contracts/validate-http-payload! :usage-read))]
           (json-response 200
                          (broker/read-usage-observations!
                            b (merge payload (credentials request payload)))))
 
         (and (= :post request-method) (= "/v1/activity-observations" uri))
-        (let [payload (read-json request)]
+        (let [payload (->> (read-json request)
+                           (contracts/validate-http-payload! :activity-publish))]
           (json-response 200
                          (broker/publish-activity-observations!
                            b (merge payload (credentials request payload)))))
@@ -196,13 +206,4 @@
      (when (str/blank? raw)
        (throw (ex-info "CCH_CONTROL_RUNNER_TOKENS must be a JSON object"
                        {:type :missing-broker-config})))
-     (let [tokens (json/parse-string raw)]
-       (when-not (and (map? tokens)
-                      (seq tokens)
-                      (every? (fn [[runner-id token]]
-                                (and (not (str/blank? runner-id))
-                                     (not (str/blank? token))))
-                              tokens))
-         (throw (ex-info "CCH_CONTROL_RUNNER_TOKENS must map runner ids to tokens"
-                         {:type :invalid-broker-config})))
-       tokens))))
+     (contracts/validate-runner-tokens! (json/parse-string raw)))))

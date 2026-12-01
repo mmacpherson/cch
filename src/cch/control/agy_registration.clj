@@ -1,6 +1,7 @@
 (ns cch.control.agy-registration
   "Host-side consumption of AGY's sandbox-written credential handoff."
   (:require [babashka.fs :as fs]
+            [cch.control.contracts :as contracts]
             [cch.subprocess :as subprocess]
             [cheshire.core :as json]
             [clojure.string :as str])
@@ -159,11 +160,11 @@
           ;; Without an atomic move we reject rather than copy a racing source.
           (Files/move source path (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
           (reset! claimed path)
-          (let [{:keys [conversationId lsAddress csrfToken]} (read-handoff path)
+          (let [{:keys [conversationId lsAddress csrfToken] :as handoff} (read-handoff path)
                 port (endpoint-port lsAddress)]
-            (when (and (= sid conversationId) port
-                       (string? csrfToken) (<= 1 (count csrfToken) 1024)
-                       (re-matches #"[A-Za-z0-9_-]+" csrfToken)
+            (when (and (contracts/valid-agy-handoff? handoff)
+                       (= sid conversationId)
+                       port
                        (listener-owned-by? pid port)
                        (metadata-valid? sid lsAddress csrfToken))
               {:ls-address lsAddress :csrf-token csrfToken})))

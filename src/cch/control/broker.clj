@@ -8,6 +8,7 @@
   acknowledgement, and duplicate detection are atomic."
   (:require [cch.activity-observation :as activity]
             [cch.control.broker-api :as api]
+            [cch.control.contracts :as contracts]
             [cch.control.naming :as naming]
             [cch.control.store :as store]
             [cch.control.usage-read-model :as usage-read-model]
@@ -98,9 +99,7 @@
     true))
 
 (defn valid-label? [value]
-  (and (string? value)
-       (<= 1 (count value) 512)
-       (not (re-find #"[\p{Cntrl}]" value))))
+  (contracts/valid-label? value))
 
 (defn route-agent [route-id]
   (cond
@@ -151,15 +150,16 @@
           native-name (try
                         (naming/normalize-native-name name)
                         (catch clojure.lang.ExceptionInfo _ nil))]
-      (cond->
-        {:id id
-         :agent agent
-         :status (if (valid-label? status) status "unknown")
-         :available (boolean available)}
-        native-name (assoc :name native-name)
-        native-url (assoc :native-url native-url)
-        (naming/normalize-auto-name auto-name) (assoc :auto-name auto-name)
-        (naming/normalize-summary summary) (assoc :summary (naming/normalize-summary summary))))))
+      (contracts/validate-sanitized-session!
+        (cond->
+          {:id id
+           :agent agent
+           :status (if (valid-label? status) status "unknown")
+           :available (boolean available)}
+          native-name (assoc :name native-name)
+          native-url (assoc :native-url native-url)
+          (naming/normalize-auto-name auto-name) (assoc :auto-name auto-name)
+          (naming/normalize-summary summary) (assoc :summary (naming/normalize-summary summary)))))))
 
 (defn clamp [value lower upper]
   (-> (or value lower) (max lower) (min upper)))
@@ -209,8 +209,7 @@
   Only available Claude/Codex routes are advertised."
   [^Broker broker {:keys [runner-id token sessions lease-ms local-ui-url]}]
   (authorize! broker runner-id token)
-  (when-not (valid-label? runner-id)
-    (throw (ex-info "runner_id is invalid" {:type :invalid-runner})))
+  (contracts/validate-runner-id! runner-id)
   (let [timestamp (now broker)
         lease-ms (clamp (or lease-ms (get-in broker [:options :lease-ms]))
                         1000 (* 5 60 1000))
@@ -330,12 +329,8 @@
 (defn validate-sequencing!
   "Check the optional channel sequence and in-reply-to id a sending runner
   attaches. Shared by the in-memory and Postgres brokers."
-  [{:keys [seq in-reply-to]}]
-  (when (and (some? seq) (not (and (integer? seq) (pos? seq))))
-    (throw (ex-info "seq is invalid" {:type :invalid-message :field :seq})))
-  (when (and (some? in-reply-to) (not (valid-label? in-reply-to)))
-    (throw (ex-info "in_reply_to is invalid"
-                    {:type :invalid-message :field :in-reply-to}))))
+  [request]
+  (contracts/validate-sequencing! request))
 
 (defn earliest-per-target
   "Keep only the earliest message for each target route, in delivery order.
@@ -356,18 +351,7 @@
   [^Broker broker
    {:keys [source target message message-id ttl-ms source-runner
            require-owned-source? seq in-reply-to] :as request}]
-  (doseq [[field value] [[:source source] [:target target] [:message-id message-id]]]
-    (when-not (valid-label? value)
-      (throw (ex-info (str (name field) " is invalid") {:type :invalid-message :field field}))))
-  (validate-sequencing! request)
-  (when (str/blank? message)
-    (throw (ex-info "message is required" {:type :invalid-message})))
-  (when (str/starts-with? (str/triml message) "/")
-    (throw (ex-info "command-mode input is not allowed"
-                    {:type :command-mode-not-allowed})))
-  (when (> (alength (.getBytes ^String message StandardCharsets/UTF_8)) max-message-bytes)
-    (throw (ex-info "message is too large"
-                    {:type :message-too-large :max-bytes max-message-bytes})))
+  (contracts/validate-enqueue-envelope! request)
   (let [timestamp (now broker)
         digest (store/content-digest message)
         ttl-ms (clamp (or ttl-ms (get-in broker [:options :message-ttl-ms]))
@@ -475,9 +459,7 @@
   acknowledgements are harmless."
   [^Broker broker {:keys [runner-id token message-id status failure]}]
   (authorize! broker runner-id token)
-  (when-not (contains? #{"delivered" "failed"} status)
-    (throw (ex-info "ack status must be delivered or failed"
-                    {:type :invalid-ack})))
+  (contracts/validate-ack-status! status)
   (locking broker
     (let [state (expire-state @(:state broker) (now broker)
                               (get-in broker [:options :max-attempts]))

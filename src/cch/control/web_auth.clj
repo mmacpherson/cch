@@ -3,6 +3,7 @@
   human switchboard. Runner pairing and provider credentials never pass
   through this namespace."
   (:require [cch.control.broker :as broker]
+            [cch.control.contracts :as contracts]
             [clojure.string :as str])
   (:import [com.nimbusds.jose JWSAlgorithm]
            [com.nimbusds.jose.crypto RSASSAVerifier]
@@ -180,13 +181,11 @@
       (when-not (contains? (:allowed-emails config) email)
         (throw (ex-info "Access identity is not allowed"
                         {:type :identity-not-allowed})))
-      (when (str/blank? subject)
-        (throw (ex-info "Access token subject is missing"
-                        {:type :invalid-access-token})))
-      {:subject subject
-       :email email
-       :issued-at issued-at
-       :expires-at expires-at})
+      (contracts/validate-access-claims!
+        {:subject subject
+         :email email
+         :issued-at issued-at
+         :expires-at expires-at}))
     (catch clojure.lang.ExceptionInfo error (throw error))
     (catch Exception error
       (throw (ex-info "Cloudflare Access token is invalid"
