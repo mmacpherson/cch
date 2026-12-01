@@ -289,7 +289,7 @@
              :from     [:events]
              :where    [:and
                         [:is-not :session-id nil]
-                        [:like :cwd (str cwd-prefix "%")]]
+                        (db/cwd-prefix-clause cwd-prefix)]
              :group-by [:session-id]
              :order-by [[:timestamp :desc]]
              :limit    (int limit)}]
@@ -323,7 +323,7 @@
                (and decision (not= decision "observe"))
                           (update :where (fnil conj [:and]) [:= :decision decision])
                since      (update :where (fnil conj [:and]) [:> :timestamp since])
-               cwd-prefix (update :where (fnil conj [:and]) [:like :cwd (str cwd-prefix "%")])
+               cwd-prefix (update :where (fnil conj [:and]) (db/cwd-prefix-clause cwd-prefix))
                (not (str/blank? q))
                (update :where (fnil conj [:and])
                        [:or

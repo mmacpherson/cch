@@ -1,22 +1,31 @@
 (ns cch.stats
   "Aggregate SQL queries for dashboard analytics."
   (:require [cch.db :as db]
+            [clojure.string :as str]
             [honey.sql :as sql]))
 
 (defn decision-counts
   "Count events grouped by decision, applying the same filters as query-events.
-  Returns a map like {\"allow\" 7, \"ask\" 1, \"deny\" 2, nil 14}."
+  Returns a map like {\"allow\" 7, \"ask\" 1, \"deny\" 2, :observe 14}."
   [& {:keys [hook event session since cwd-prefix]}]
-  (let [q (cond-> {:select   [[:%count.* :n]
-                               :decision]
-                    :from     [:events]
-                    :group-by [:decision]}
+  ;; When `since` is the sole filter, wide windows (e.g. 30d) can tempt SQLite
+  ;; into scanning idx_events_decision + heap lookups to avoid a 5-row GROUP BY
+  ;; temp B-tree. Hinting idx_events_timestamp keeps the query on the covering
+  ;; index (timestamp, decision, hook_name).
+  (let [since-only? (and since (not (or hook event session cwd-prefix)))
+        q (cond-> {:select   [[:%count.* :n]
+                              :decision]
+                   :from     [:events]
+                   :group-by [:decision]}
             hook       (update :where (fnil conj [:and]) [:= :hook-name hook])
             event      (update :where (fnil conj [:and]) [:= :event-type event])
             session    (update :where (fnil conj [:and]) [:= :session-id session])
             since      (update :where (fnil conj [:and]) [:> :timestamp since])
-            cwd-prefix (update :where (fnil conj [:and]) [:like :cwd (str cwd-prefix "%")]))]
-    (->> (db/query (first (sql/format q {:inline true})))
+            cwd-prefix (update :where (fnil conj [:and]) (db/cwd-prefix-clause cwd-prefix)))
+        sql-str (cond-> (first (sql/format q {:inline true}))
+                  since-only? (str/replace-first "FROM events "
+                                                 "FROM events INDEXED BY idx_events_timestamp "))]
+    (->> (db/query sql-str)
          (reduce (fn [m {:keys [decision n]}]
                    (assoc m (or decision :observe) n))
                  {}))))

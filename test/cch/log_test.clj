@@ -2,7 +2,9 @@
   (:require [clojure.test :refer [deftest is testing]]
             [cch.db :as db]
             [cch.log :as log]
+            [cch.stats :as stats]
             [cch.event-payload :as payload]
+            [honey.sql :as sql]
             [cheshire.core :as json]
             [babashka.fs :as fs]
             [babashka.process :as p]
@@ -168,6 +170,56 @@
                  (mapv :session_id
                        (log/recent-sessions :limit 30
                                             :cwd-prefix "/repo-a"))))))
+      (finally
+        (fs/delete-tree tmp-dir)))))
+
+(deftest filtered-decision-counts-and-cwd-prefix-use-covering-indexes
+  (let [tmp-dir (str (fs/create-temp-dir {:prefix "log-dc-idx-"}))
+        db-path (str tmp-dir "/test.db")]
+    (try
+      (with-redefs [db/db-path (constantly db-path)]
+        (log/ensure-db! db-path)
+        (p/sh ["sqlite3" db-path
+               (str "INSERT INTO events (timestamp, session_id, hook_name, event_type, cwd, decision)"
+                    " VALUES ('2026-01-01T00:00:01', 's1', 'event-log', 'PostToolUse', '/work/my_repo', NULL);"
+                    "INSERT INTO events (timestamp, session_id, hook_name, event_type, cwd, decision)"
+                    " VALUES ('2026-01-02T00:00:01', 's2', 'command-guard', 'PreToolUse', '/work/my_repo/sub', 'allow');"
+                    "INSERT INTO events (timestamp, session_id, hook_name, event_type, cwd, decision)"
+                    " VALUES ('2026-01-02T00:00:02', 's2', 'command-guard', 'PreToolUse', '/work/my_repo/sub', 'deny');"
+                    "INSERT INTO events (timestamp, session_id, hook_name, event_type, cwd, decision)"
+                    " VALUES ('2026-01-02T00:00:03', 's3', 'event-log', 'PreToolUse', '/work/myXrepo', NULL);")])
+        (testing "exact decision counts across all common filters"
+          (is (= {:observe 2 "allow" 1 "deny" 1} (stats/decision-counts)))
+          (is (= {:observe 2} (stats/decision-counts :hook "event-log")))
+          (is (= {"allow" 1 "deny" 1} (stats/decision-counts :hook "command-guard")))
+          (is (= {"allow" 1 "deny" 1 :observe 1} (stats/decision-counts :since "2026-01-02T00:00:00")))
+          (is (= {:observe 1 "allow" 1 "deny" 1} (stats/decision-counts :cwd-prefix "/work/my_repo"))
+              "underscore in cwd-prefix must be matched literally, not as a LIKE wildcard")
+          (is (= {"allow" 1 "deny" 1 :observe 1} (stats/decision-counts :event "PreToolUse"))))
+        (testing "filtered decision-counts and cwd recent-sessions use covering/prefix indexes"
+          (let [plan (fn [q]
+                       (apply str (map :detail (db/query (str "EXPLAIN QUERY PLAN " q)))))]
+            (is (re-find #"COVERING INDEX idx_events_hook"
+                         (plan "SELECT COUNT(*) AS n, decision FROM events WHERE hook_name = 'event-log' GROUP BY decision")))
+            (is (re-find #"COVERING INDEX idx_events_timestamp"
+                         (plan "SELECT COUNT(*) AS n, decision FROM events INDEXED BY idx_events_timestamp WHERE timestamp > '2026-01-02T00:00:00' GROUP BY decision")))
+            (is (re-find #"COVERING INDEX idx_events_cwd"
+                         (plan (first (sql/format {:select [[:%count.* :n] :decision]
+                                                   :from [:events]
+                                                   :where (db/cwd-prefix-clause "/work/my_repo")
+                                                   :group-by [:decision]}
+                                                  {:inline true})))))
+            (is (re-find #"COVERING INDEX idx_events_event"
+                         (plan "SELECT COUNT(*) AS n, decision FROM events WHERE event_type = 'PreToolUse' GROUP BY decision")))
+            (is (re-find #"INDEX idx_events_cwd"
+                         (plan (first (sql/format {:select [:session-id [[:max :timestamp] :timestamp]]
+                                                   :from [:events]
+                                                   :where [:and [:is-not :session-id nil]
+                                                           (db/cwd-prefix-clause "/work/my_repo")]
+                                                   :group-by [:session-id]
+                                                   :order-by [[:timestamp :desc]]
+                                                   :limit 30}
+                                                  {:inline true}))))))))
       (finally
         (fs/delete-tree tmp-dir)))))
 

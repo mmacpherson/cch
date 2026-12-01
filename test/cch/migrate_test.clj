@@ -7,7 +7,8 @@
 
 (defn- create-legacy-events-table! [db]
   (p/sh ["sqlite3" db
-         "CREATE TABLE events (id INTEGER PRIMARY KEY, hook_name TEXT, event_type TEXT);"]))
+         (str "CREATE TABLE events (id INTEGER PRIMARY KEY, timestamp TEXT, "
+              "hook_name TEXT, event_type TEXT, cwd TEXT, decision TEXT);")]))
 
 (defn- create-legacy-context-snapshots-table! [db]
   (p/sh ["sqlite3" db

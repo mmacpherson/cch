@@ -92,3 +92,16 @@
               init
               (jdbc/plan ds [sql] opts)))
     (catch java.sql.SQLException _ init)))
+
+(defn cwd-prefix-clause
+  "Case-sensitive range predicate for prefix matching on `cwd`. Unlike
+  `LIKE 'prefix%'` (case-insensitive by default in SQLite, forcing a full
+  table scan), `cwd >= prefix AND cwd < next-prefix` uses `idx_events_cwd`
+  directly and treats `_` and `%` in paths literally."
+  [prefix]
+  (let [s (str prefix)
+        n (count s)]
+    (if (and (pos? n) (< (int (.charAt s (dec n))) 0xFFFF))
+      (let [upper (str (subs s 0 (dec n)) (char (inc (int (.charAt s (dec n))))))]
+        [:and [:>= :cwd s] [:< :cwd upper]])
+      [:like :cwd (str s "%")])))

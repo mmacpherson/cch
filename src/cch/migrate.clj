@@ -132,7 +132,19 @@
              "ON usage_observations(agent, window_key, resets_at, observed_at, used_percentage);"
              "CREATE INDEX IF NOT EXISTS idx_usage_observations_time "
              "ON usage_observations(agent, window_key, observed_at, used_percentage, resets_at);"
-             "DROP INDEX IF EXISTS idx_usage_observations_forecast;")}])
+             "DROP INDEX IF EXISTS idx_usage_observations_forecast;")}
+   ;; Upgrade four existing single-column indexes on events to covering
+   ;; indexes for filtered /events decision-counts and top-hooks
+   ;; (claude-code-hooks-46v). Net index count stays unchanged (9).
+   {:id "0013-events-covering-indexes"
+    :up (str "DROP INDEX IF EXISTS idx_events_timestamp;"
+             "CREATE INDEX idx_events_timestamp ON events(timestamp, decision, hook_name);"
+             "DROP INDEX IF EXISTS idx_events_hook;"
+             "CREATE INDEX idx_events_hook ON events(hook_name, decision);"
+             "DROP INDEX IF EXISTS idx_events_cwd;"
+             "CREATE INDEX idx_events_cwd ON events(cwd, decision);"
+             "DROP INDEX IF EXISTS idx_events_event;"
+             "CREATE INDEX idx_events_event ON events(event_type, decision);")}])
 
 (defn migration-ids
   "Ordered ids of every defined migration. Public so tests and

@@ -19,11 +19,15 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_session   ON events(session_id);
-CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
-CREATE INDEX IF NOT EXISTS idx_events_hook      ON events(hook_name);
+-- Covering indexes for filtered /events decision-counts and dashboard
+-- aggregates (claude-code-hooks-46v): keep the same 9 indexes on events
+-- while appending `decision` (and `hook_name` on timestamp for top-hooks)
+-- so high-volume GROUP BY decision queries stay index-only.
+CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp, decision, hook_name);
+CREATE INDEX IF NOT EXISTS idx_events_hook      ON events(hook_name, decision);
 CREATE INDEX IF NOT EXISTS idx_events_decision  ON events(decision);
-CREATE INDEX IF NOT EXISTS idx_events_cwd       ON events(cwd);
-CREATE INDEX IF NOT EXISTS idx_events_event     ON events(event_type);
+CREATE INDEX IF NOT EXISTS idx_events_cwd       ON events(cwd, decision);
+CREATE INDEX IF NOT EXISTS idx_events_event     ON events(event_type, decision);
 CREATE INDEX IF NOT EXISTS idx_events_agent     ON events(agent);
 CREATE INDEX IF NOT EXISTS idx_events_node      ON events(node);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_node_origin ON events(node, origin_id);
