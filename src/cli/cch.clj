@@ -106,7 +106,10 @@
   (println)
   (println "Run 'cch <command> --help' for details."))
 
-(defn -main [& args]
+(defn dispatch
+  "Run a command inside the caller's JVM. Long-running handlers block until
+  their shutdown/EOF; embedding callers retain ownership of executor pools."
+  [& args]
   (let [[cmd & rest-args] args
         spec (lookup cmd)]
     (cond
@@ -134,3 +137,16 @@
 
           :else
           ((:fn spec) options arguments))))))
+
+
+(defn -main
+  "Process entrypoint: release Clojure executor threads after the command ends."
+  [& args]
+  (try
+    (apply dispatch args)
+    (finally
+      ;; Process helpers use Clojure futures to drain child streams. Their
+      ;; non-daemon cached threads otherwise keep a finished CLI alive for 60s.
+      ;; Serve/broker/runner/stdio MCP handlers block, so cleanup runs only after
+      ;; those handlers stop (and on errors), never during an active service.
+      (shutdown-agents))))
