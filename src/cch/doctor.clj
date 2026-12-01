@@ -218,7 +218,8 @@
      :installed? (codex-block-installed? toml)
      :config     path
      :mcp-transport (:transport (cs/control-mcp-info toml))
-     :extra      {:dispatcher (cs/dispatcher-diagnostics toml)
+     :extra      {:status-line-provider? (fs/exists? (str (home) "/.local/share/cch/codex-statusline.py"))
+                  :dispatcher (cs/dispatcher-diagnostics toml)
                   :trusted-projects (count trusted)
                   :cwd-trusted?     (path-covered-by? trusted cwd)}}))
 

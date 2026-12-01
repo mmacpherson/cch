@@ -104,6 +104,9 @@ ln -sf "$repo/bin/cch-eval" "$bin/cch-eval"
 # Both provider entry points use the same bundled renderer. Refresh AGY's
 # wrapper when it was previously installed, without changing its settings.
 install -m 644 "$repo/resources/statusline-render.sh" "$share/statusline-render.sh"
+if [[ -f "$share/codex-statusline.py" ]]; then
+  install -m 644 "$repo/resources/codex-statusline.py" "$share/codex-statusline.py"
+fi
 if [[ -f "$share/agy-statusline-command.sh" ]]; then
   install -m 755 "$repo/resources/agy-statusline-command.sh" "$share/agy-statusline-command.sh"
 fi

@@ -175,7 +175,18 @@ Claude Code and AGY also share one status-line renderer: model, context,
 weekly burn, then separate `5h` and `7d` fields showing percentage **used**,
 forecast percentage at reset and time until reset. Current usage comes from
 the live provider payload; estimates come from `/forecast?agent=...`. If the
-server is unavailable, current usage and reset times remain visible.
+server is unavailable, current usage and reset times remain visible. Cached
+forecasts for a different reset or below fresh live usage stay hidden until
+refreshed.
+
+Codex 0.172+ can use the same renderer through an experimental, lightweight
+stdio MCP provider. With the shared Codex app server running, opt in using
+`cch codex-statusline`. It enables the feature and selects the provider through
+Codex's atomic config API, preserving the three previous settings in an
+owner-only sidecar. Reopen existing TUIs if the footer has not switched.
+`cch codex-statusline --uninstall` restores the previous selection and settings;
+a provider selected afterward is preserved. The original built-in item list
+is retained. Footer reads never publish usage snapshots or send messages.
 
 The summary includes its as-of time, most recent report time, observation age,
 actual burn interval and local/fleet scope. Local views share a cached window

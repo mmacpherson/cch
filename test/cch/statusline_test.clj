@@ -82,3 +82,9 @@
   (let [payload (dissoc agy-payload :quota)
         line (:line (render "agy" payload nil))]
     (is (= "Example Model │ Ctx: 33%" line))))
+
+(deftest cached-forecast-below-live-consumption-is-suppressed
+  (let [line (:line (render "agy" agy-payload
+                            (assoc-in forecast [:seven_day :projected_pct] 20.0)))]
+    (is (str/includes? line "7d: 31% · 2d2h"))
+    (is (not (str/includes? line "~20% · 2d2h")))))

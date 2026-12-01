@@ -16,6 +16,7 @@
             [cch.doctor :as doctor]
             [cch.server :as server]
             [cli.control-cmd :as control-cmd]
+            [cli.codex-statusline :as codex-statusline]
             [cli.broker-service :as broker-service]
             [cli.init :as init]
             [cli.install :as install]
@@ -47,6 +48,9 @@
                  :opts [[nil "--global" "Remove from the global Claude settings.json"]
                         [nil "--codex"  "Remove the cch block from $CODEX_HOME/config.toml"]
                         [nil "--agy"    "Restore the previous AGY status line"]]}]
+   ["codex-statusline" {:desc "Install the experimental shared Codex usage footer"
+                         :fn #'codex-statusline/run
+                         :opts [[nil "--uninstall" "Restore the previous footer configuration"]]}]
    ["list"      {:desc "Show available and installed hooks"
                  :fn   #'list-cmd/run}]
    ["log"       {:desc "Query event history"

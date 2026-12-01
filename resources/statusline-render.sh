@@ -6,11 +6,11 @@
 # (default→yellow→orange→red) reflects the projected danger level.
 
 agent=${1:-claude-code}
-case "$agent" in claude-code|agy) ;; *) exit 1 ;; esac
+case "$agent" in claude-code|agy|codex) ;; *) exit 1 ;; esac
 input=$(cat)
 
 # --- Feed full status payload to cch server (fire-and-forget) ---
-if command -v curl >/dev/null 2>&1; then
+if [ "$agent" != codex ] && command -v curl >/dev/null 2>&1; then
     (
         printf '%s' "$input" | curl -s -o /dev/null \
           --connect-timeout 0.1 --max-time 0.5 \
@@ -88,7 +88,7 @@ color_for_proj() {
 # --- /ewma: Bayesian projection for both 5h and 7d windows ---
 # Tight timeout — if the cch dev server is down, we silently fall back to
 # whatever we can pull from the payload itself.
-ewma_json=$(curl -sf --max-time 1.0 "http://127.0.0.1:8888/forecast?agent=$agent" 2>/dev/null)
+ewma_json=$(curl -sf --max-time "${CCH_STATUSLINE_FORECAST_TIMEOUT:-1.0}" "http://127.0.0.1:8888/forecast?agent=$agent" 2>/dev/null)
 
 # A cached projection belongs to one reset. Hide it (and its burn rate)
 # when the live payload has already moved to another quota window.
@@ -114,6 +114,9 @@ build_window_part() {
 
     # Use the forecast server only for the projection and time-to-reset.
     if [ -n "$ewma_json" ]; then
+        if [ -z "$now_pct" ]; then
+            now_pct=$(echo "$ewma_json" | jq -r "${json_path}.current_pct // empty" 2>/dev/null)
+        fi
         proj_pct=$(echo "$ewma_json" | jq -r "${json_path}.projected_pct // empty" 2>/dev/null)
         secs_left=$(echo "$ewma_json" | jq -r "${json_path}.secs_left // empty"    2>/dev/null)
     fi
@@ -127,6 +130,11 @@ build_window_part() {
     time_left=""
     [ -n "$secs_left" ] && time_left=$(fmt_duration_short "$secs_left")
 
+    # A forecast below fresh live usage is stale. Wait for a matching
+    # forecast instead of inventing an adjusted estimate in the renderer.
+    if [ -n "$proj_pct" ] && awk -v p="$proj_pct" -v used="$now_pct" 'BEGIN{exit !(p<used)}'; then
+        proj_pct=""
+    fi
     local proj_field=""
     if [ -n "$proj_pct" ]; then
         col=$(color_for_proj "$proj_pct")
