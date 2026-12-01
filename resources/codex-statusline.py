@@ -89,7 +89,9 @@ def ui_tree(line):
         children.append(
             {"type": "text", "props": dict(props), "children": [line[end:]]}
         )
-    return {"type": "text", "props": {"preserveWhitespace": True}, "children": children}
+    # Keep this tree within the installed 0.172 contract. Newer upstream
+    # TextProps (for example preserveWhitespace) fail strict TUI parsing.
+    return {"type": "text", "children": children}
 
 
 def render(state):
@@ -124,7 +126,7 @@ def respond(method, params):
         return {
             "protocolVersion": "2025-06-18",
             "capabilities": {"tools": {}, "resources": {}},
-            "serverInfo": {"name": "cch-statusline", "version": "1.0"},
+            "serverInfo": {"name": "cch-statusline", "version": "1.0.1"},
         }
     if method == "ping":
         return {}

@@ -180,7 +180,8 @@ forecasts for a different reset or below fresh live usage stay hidden until
 refreshed.
 
 Codex 0.172+ can use the same renderer through an experimental, lightweight
-stdio MCP provider. With the shared Codex app server running, opt in using
+stdio MCP provider. Its emitted UI uses the 0.172 release contract.
+With the shared Codex app server running, opt in using
 `cch codex-statusline`. It enables the feature and selects the provider through
 Codex's atomic config API, preserving the three previous settings in an
 owner-only sidecar. Reopen existing TUIs if the footer has not switched.

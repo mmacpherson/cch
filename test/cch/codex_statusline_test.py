@@ -80,6 +80,23 @@ class ProviderTest(unittest.TestCase):
             tree["children"][1]["props"], {"color": "yellow", "italic": True}
         )
 
+    def test_tree_matches_codex_0172_text_contract(self):
+        # Release contract, not main:
+        # codex/rust-v0.172.0/.../create-statusline/references/statusline.d.ts
+        allowed_props = {"color", "weight", "italic", "underline"}
+
+        def validate(node):
+            if isinstance(node, str):
+                return
+            self.assertEqual(node["type"], "text")
+            self.assertLessEqual(set(node), {"type", "props", "children"})
+            self.assertLessEqual(set(node.get("props", {})), allowed_props)
+            for child in node["children"]:
+                validate(child)
+
+        for line in ["Codex | 7d: 64%", "5h: 44% · \x1b[33m\x1b[3m~80%\x1b[0m"]:
+            validate(provider.ui_tree(line))
+
     def test_shared_renderer_and_stdio_protocol(self):
         with tempfile.TemporaryDirectory() as d:
             curl = Path(d, "curl")
