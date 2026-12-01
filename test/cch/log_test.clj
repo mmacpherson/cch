@@ -219,7 +219,58 @@
                                                    :group-by [:session-id]
                                                    :order-by [[:timestamp :desc]]
                                                    :limit 30}
-                                                  {:inline true}))))))))
+                                                  {:inline true})))))))
+        (testing "since-only decision-counts emits INDEXED BY idx_events_timestamp"
+          (let [captured (atom [])]
+            (with-redefs [db/query (fn [s] (swap! captured conj s) nil)]
+              (stats/decision-counts :since "2026-01-02T00:00:00")
+              (stats/decision-counts :since "2026-01-02T00:00:00" :hook "event-log"))
+            (is (clojure.string/includes? (first @captured) "FROM events INDEXED BY idx_events_timestamp "))
+            (is (not (clojure.string/includes? (second @captured) "INDEXED BY"))))))
+      (finally
+        (fs/delete-tree tmp-dir)))))
+
+(deftest cwd-prefix-clause-handles-unicode-scalar-boundaries-and-wildcards
+  (let [tmp-dir (str (fs/create-temp-dir {:prefix "log-unicode-prefix-"}))
+        db-path (str tmp-dir "/test.db")
+        ds {:dbtype "sqlite" :dbname db-path}
+        cp (fn [^long code] (String. (Character/toChars (int code))))
+        u-d7ff   (str "/u/" (cp 0xD7FF))
+        u-e000   (str "/u/" (cp 0xE000))
+        u-ffff   (str "/u/" (cp 0xFFFF))
+        u-10000  (str "/u/" (cp 0x10000))
+        u-1ffff  (str "/u/" (cp 0x1FFFF))
+        u-20000  (str "/u/" (cp 0x20000))
+        u-10ffff (str "/u/" (cp 0x10FFFF))
+        u-max    (cp 0x10FFFF)
+        wild     "/w/100%_Mix"]
+    (try
+      (with-redefs [db/db-path (constantly db-path)]
+        (log/ensure-db! db-path)
+        (doseq [[idx cwd]
+                (map-indexed
+                  vector
+                  [u-d7ff (str u-d7ff "/child") u-e000
+                   u-ffff (str u-ffff "/child") u-10000
+                   u-1ffff (str u-1ffff "/child") u-20000
+                   u-10ffff (str u-10ffff "/child") "/u0"
+                   u-max (str u-max "/child")
+                   wild (str wild "/child") "/w/100X_Mix" "/w/100%_mix"])]
+          (next.jdbc/execute!
+            ds
+            [(str "INSERT INTO events (timestamp, session_id, hook_name, event_type, cwd, decision) "
+                  "VALUES ('2026-01-01T00:00:01', ?, 'event-log', 'PostToolUse', ?, NULL)")
+             (str "s-" idx) cwd]))
+        (doseq [[label prefix expected]
+                [["U+D7FF skips surrogate hole" u-d7ff 2]
+                 ["U+FFFF crosses into supplementary plane" u-ffff 2]
+                 ["U+1FFFF increments supplementary scalar" u-1ffff 2]
+                 ["U+10FFFF carries into preceding scalar" u-10ffff 2]
+                 ["all-U+10FFFF uses lower-bound-only range" u-max 2]
+                 ["literal % and _ with case sensitivity" wild 2]]]
+          (testing label
+            (is (= {:observe expected} (stats/decision-counts :cwd-prefix prefix)))
+            (is (= expected (count (log/recent-sessions :limit 30 :cwd-prefix prefix)))))))
       (finally
         (fs/delete-tree tmp-dir)))))
 

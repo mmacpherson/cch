@@ -93,15 +93,46 @@
               (jdbc/plan ds [sql] opts)))
     (catch java.sql.SQLException _ init)))
 
+(defn- unicode-prefix-upper-bound
+  "Return the smallest valid Unicode string strictly greater than every valid
+  UTF-8 string starting with `s`, or nil when every scalar in `s` is U+10FFFF
+  (or `s` is empty). Returns ::invalid when `s` contains an unpaired surrogate."
+  [^String s]
+  (let [n (.length s)]
+    (loop [i 0
+           cps (transient [])]
+      (if (< i n)
+        (let [cp (.codePointAt s i)
+              step (Character/charCount cp)]
+          (if (<= 0xD800 cp 0xDFFF)
+            ::invalid
+            (recur (+ i step) (conj! cps cp))))
+        (let [scalars (persistent! cps)
+              idx (loop [j (dec (count scalars))]
+                    (cond
+                      (< j 0) -1
+                      (< (nth scalars j) 0x10FFFF) j
+                      :else (recur (dec j))))]
+          (when (>= idx 0)
+            (let [cp (nth scalars idx)
+                  next-cp (if (= cp 0xD7FF) 0xE000 (inc cp))
+                  sb (StringBuilder.)]
+              (dotimes [k idx]
+                (.appendCodePoint sb (int (nth scalars k))))
+              (.appendCodePoint sb (int next-cp))
+              (.toString sb))))))))
+
 (defn cwd-prefix-clause
   "Case-sensitive range predicate for prefix matching on `cwd`. Unlike
   `LIKE 'prefix%'` (case-insensitive by default in SQLite, forcing a full
-  table scan), `cwd >= prefix AND cwd < next-prefix` uses `idx_events_cwd`
-  directly and treats `_` and `%` in paths literally."
+  table scan), `cwd >= prefix AND cwd < upper` uses `idx_events_cwd`
+  directly and treats `_` and `%` in paths literally. Uses a Unicode-scalar
+  successor (skipping surrogates, carrying across U+10FFFF) so boundary code
+  points like U+D7FF, U+FFFF, and U+1FFFF match exact descendants."
   [prefix]
   (let [s (str prefix)
-        n (count s)]
-    (if (and (pos? n) (< (int (.charAt s (dec n))) 0xFFFF))
-      (let [upper (str (subs s 0 (dec n)) (char (inc (int (.charAt s (dec n))))))]
-        [:and [:>= :cwd s] [:< :cwd upper]])
-      [:like :cwd (str s "%")])))
+        upper (unicode-prefix-upper-bound s)]
+    (cond
+      (= ::invalid upper) [:= [:substr :cwd [:inline 1] [:inline (count s)]] s]
+      (some? upper)       [:and [:>= :cwd s] [:< :cwd upper]]
+      :else               [:>= :cwd s])))

@@ -442,3 +442,20 @@
       (let [bundle (#'cch.forecast/build-current-window "claude-code" :seven-day)]
         (is (= 1 @finals-calls) "build-current-window should query historical finals once, not twice")
         (is (some? bundle))))))
+
+(deftest fleet-profile-cache-respects-ttl-and-clock-rollback
+  (let [fits (atom 0)
+        fake-db (str "/tmp/fleet-profile-cache-test-" (System/nanoTime) ".db")]
+    (with-redefs [db/db-path (constantly fake-db)
+                  cch.forecast/hourly-rows (fn [_ _] [])
+                  cch.usage-model/fleet-harmonic-profile
+                  (fn [_ _]
+                    (swap! fits inc)
+                    {:fit @fits})]
+      (is (= {:fit 1} (#'cch.forecast/fleet-profile 10000)))
+      (is (= {:fit 1} (#'cch.forecast/fleet-profile 13599))
+          "within 3600s TTL reuses cached profile")
+      (is (= {:fit 2} (#'cch.forecast/fleet-profile 13600))
+          "at TTL boundary recomputes profile")
+      (is (= {:fit 3} (#'cch.forecast/fleet-profile 12000))
+          "clock rollback (now < cached ts) invalidates and recomputes"))))

@@ -356,7 +356,7 @@
   (let [zone (ZoneId/systemDefault)
         k    [(db/db-path) (.getId zone)]
         {:keys [ts profile]} (get @fleet-profile-cache k)]
-    (if (and profile (< (- now ts) fleet-profile-ttl-secs))
+    (if (and profile (<= ts now) (< (- now ts) fleet-profile-ttl-secs))
       profile
       (let [fresh (model/fleet-harmonic-profile
                     (into {}

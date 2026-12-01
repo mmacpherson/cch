@@ -109,12 +109,27 @@
                   (let [leased (:messages (broker/poll! b {:runner-id "runner-b"
                                                            :token "tok-b-secret"
                                                            :limit 10}))
-                        targets (map :target leased)]
+                        targets (map :target leased)
+                        ;; Earliest non-terminal message per target must be the one leased
+                        non-term-by-target
+                        (->> (keys known)
+                             (map (fn [mid]
+                                    (assoc (broker/message-status b "runner-a" "tok-a-secret" mid)
+                                           :message-id mid)))
+                             (remove #(broker/terminal-status? (:status %)))
+                             (group-by :target))]
                     (and
                       ;; Strictly at most one leased message per target route
                       (= (count targets) (count (set targets)))
                       ;; Attempts bounded by max-attempts
-                      (every? #(<= 1 (:attempts %) 3) leased)))
+                      (every? #(<= 1 (:attempts %) 3) leased)
+                      ;; Each leased message is the earliest undelivered on its target
+                      (every? (fn [{:keys [target message-id]}]
+                                (let [earliest (->> (get non-term-by-target target)
+                                                    (sort-by (juxt :created-at :message-id))
+                                                    first)]
+                                  (= message-id (:message-id earliest))))
+                              leased)))
 
                   :ack
                   (let [msg-id a1 status a2]
@@ -220,11 +235,54 @@
                 res (broker/publish-usage! b {:runner-id "runner-a" :token "tok-a-secret"
                                               :observations obs})
                 expected-cursor (+ prev-cursor (count new-ids))]
-            (if (and (= (:accepted res) (count new-ids))
+                (if (and (= (:accepted res) (count new-ids))
                      (= (+ (:accepted res) (:duplicates res)) (count obs))
                      (>= (:latest-cursor res) prev-cursor)
                      (= (:latest-cursor res) expected-cursor))
               (recur more (into seen-ids new-ids) (:latest-cursor res))
+              false)))))))
+
+(defn- make-activity-obs [clock-ms idx action]
+  {:event-id (format "%064x" (long (+ (* idx 100) (case action "turn.started" 1 "session.started" 2 3))))
+   :schema-version 1
+   :observed-at (- clock-ms (* idx 1000))
+   :agent (if (even? idx) "claude-code" "codex")
+   :action action
+   :outcome "observed"})
+
+(defspec broker-activity-cursor-monotonicity-and-dedup 80
+  (prop/for-all [batches (gen/vector
+                           (gen/tuple
+                             (gen/elements ["runner-a" "runner-b"])
+                             (gen/vector
+                               (gen/tuple (gen/choose 1 10)
+                                          (gen/elements ["turn.started" "session.started"]))
+                               1 5))
+                           1 12)]
+    (let [clock (atom 2000000000000)
+          b (broker/new-broker runner-tokens {:now-fn #(deref clock)})]
+      (loop [[entry & more] batches
+             seen-ids {} ;; event-id -> first runner-id
+             prev-cursor 0]
+        (if-not entry
+          (let [recent (api/recent-activity-observations b {:limit 100})]
+            (and (= (set (keys seen-ids)) (set (map :event-id recent)))
+                 (= (count seen-ids) (count recent))
+                 (every? #(= (get seen-ids (:event-id %)) (:runner-id %)) recent)))
+          (let [[runner items] entry
+                obs (mapv (fn [[idx action]] (make-activity-obs @clock idx action)) items)
+                new-ids (remove #(contains? seen-ids %) (distinct (map :event-id obs)))
+                res (broker/publish-activity! b {:runner-id runner
+                                                 :token (get runner-tokens runner)
+                                                 :observations obs})
+                expected-cursor (+ prev-cursor (count new-ids))]
+            (if (and (= (:accepted res) (count new-ids))
+                     (= (+ (:accepted res) (:duplicates res)) (count obs))
+                     (>= (:latest-cursor res) prev-cursor)
+                     (= (:latest-cursor res) expected-cursor))
+              (recur more
+                     (reduce (fn [m eid] (assoc m eid runner)) seen-ids new-ids)
+                     (:latest-cursor res))
               false)))))))
 
 ;; ---------------------------------------------------------------------------
